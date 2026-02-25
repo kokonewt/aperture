@@ -5,11 +5,17 @@ from tkinter import font as tk_font
 from PIL import Image, ImageTk, ImageFont
 from pathlib import Path
 import shutil
+import sys
 import os
 try:
     import sv_ttk
 except ImportError:
     sv_ttk = None
+
+def resource_path(relative_path):
+    """ Get absolute path to resource, works for dev and PyInstaller """
+    base_path = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base_path, relative_path)
 
 CUSTOM_FONT_NAME = "Righteous"  # Change this to your installed font name, or None for Arial
 
@@ -46,7 +52,7 @@ def init_fonts():
 def load_icon(name, size=(20, 20)):
     """Load an icon from ./icons/<name> and return ImageTk.PhotoImage.
     Returns None if missing, allowing UI to still work."""
-    icon_path = Path("./resources/icons") / name
+    icon_path = Path(resource_path(f"resources/icons/{name}"))
     if not icon_path.exists():
         return None
     img = Image.open(icon_path).resize(size, Image.Resampling.LANCZOS)
@@ -69,7 +75,7 @@ def create_drop_zone(parent, text, icon=None):
 
     lbl = tk.Label(inner, text=text, bg="#2b2b2b", fg="#e6e6e6", font=FONT_NORMAL)
     lbl.pack()
-    return frame, lbl
+    return frame, lbl, inner
 
 # -------------------------
 # Modern Button w/Optional Icon
@@ -125,7 +131,8 @@ class ToggleSwitch(tk.Canvas):
         )
 
         # --- LOAD ARROW ICON ---
-        self.base_icon = Image.open(f"./resources/icons/{knob_icon}").convert("RGBA")
+        icon_path = resource_path(f"resources/icons/{knob_icon}")
+        self.base_icon = Image.open(icon_path).convert("RGBA")
         self.icon_size = self.h - 6
         self.base_icon = self.base_icon.resize((self.icon_size, self.icon_size), Image.Resampling.LANCZOS)
         self.canvas_size = self.icon_size  # square canvas
@@ -226,7 +233,92 @@ def drop_files(event):
         files = [f.strip("{}") for f in raw.split("} {")]
     else:
         files = [raw]
-    process_images(files)
+    
+    # Route to appropriate handler based on mode
+    if mode_var.get():  # Stitch mode
+        process_stitch(files)
+    else:  # Ratio mode
+        process_images(files)
+
+# --- Image stitching ---
+def process_stitch(filepaths):
+    """Combine multiple images vertically with padding to achieve 4:5 ratio."""
+    if len(filepaths) < 2:
+        messagebox.showwarning("Stitch Error", "Please provide at least 2 images to stitch")
+        status_label.config(text="Error: Need at least 2 images")
+        return
+    
+    status_label.config(text="Stitching...")
+    root.update_idletasks()
+    
+    try:
+        # Open all images
+        images = [Image.open(Path(f)).convert("RGB") for f in filepaths]
+        
+        # Find the maximum width and resize all to match
+        max_width = max(img.width for img in images)
+        resized_images = []
+        for img in images:
+            if img.width != max_width:
+                new_height = int(img.height * (max_width / img.width))
+                img = img.resize((max_width, new_height), Image.Resampling.LANCZOS)
+            resized_images.append(img)
+        
+        # Calculate total padding space available
+        num_gaps = len(resized_images) + 1  # gaps before first, between, and after last image
+        
+        # Determine available padding space (will be calculated below)
+        # First, get total image height without inter-image padding
+        images_only_height = sum(img.height for img in resized_images)
+        
+        # Create a test canvas to calculate required padding
+        target_ratio = 4 / 5  # width : height
+        
+        # Calculate what final dimensions should be to maintain 4:5 ratio
+        if max_width / images_only_height > target_ratio:
+            # Too wide, need vertical padding
+            final_w = max_width
+            final_h = int(max_width / target_ratio)
+        else:
+            # Too tall, need horizontal padding
+            final_w = int(images_only_height * target_ratio)
+            final_h = images_only_height
+        
+        # Calculate total vertical padding available
+        total_v_padding = final_h - images_only_height
+        padding_per_gap = total_v_padding // num_gaps
+        
+        # Create final image with inter-image padding
+        final_img = Image.new("RGB", (final_w, final_h), (255, 255, 255))
+        
+        # Calculate horizontal offset for centering (if adding horizontal padding)
+        h_offset = (final_w - max_width) // 2
+        
+        # Paste images with equal padding
+        y_offset = padding_per_gap
+        for img in resized_images:
+            final_img.paste(img, (h_offset, y_offset))
+            y_offset += img.height + padding_per_gap
+        
+        # Save with timestamp to distinguish from ratio-mode images
+        import time
+        import re
+        
+        # Extract the highest number from filenames for naming
+        numbers = []
+        for fp in filepaths:
+            match = re.search(r'(\d+)', Path(fp).stem)
+            if match:
+                numbers.append(int(match.group(1)))
+        
+        highest_num = max(numbers) if numbers else 0
+        out_path = OUTPUT_DIR / f"DSC_{highest_num}_Stacked.jpg"
+        final_img.save(out_path, "JPEG")
+        
+        status_label.config(text=f"Stitched {len(filepaths)} images successfully")
+    except Exception as e:
+        messagebox.showerror("Stitch Error", f"Error stitching images: {e}")
+        status_label.config(text="Error: Stitching failed")
 
 # --- Match NEFs ---
 def match_nefs():
@@ -279,10 +371,49 @@ if sv_ttk:
     sv_ttk.set_theme("dark")
 root.option_add("*Font", ("Arial", 11))
 
+# Mode variable (False = Ratio, True = Stitch)
+mode_var = tk.BooleanVar(value=False)
+
+# --- Title Frame ---
+title_frame = tk.Frame(root, bg="#1a1a1a", height=60)
+title_frame.pack(fill="x", padx=0, pady=0)
+title_frame.pack_propagate(False)
+
+title_label = tk.Label(title_frame, text="RATIO MODE", font=("Arial", 16, "bold"), 
+                       bg="#1a1a1a", fg="#ffd900")
+title_label.pack(pady=8)
+
 # --- Drop Zone ---
-drop_frame, drop_label = create_drop_zone(root, "Drag & Drop JPG Files Here", icon=tray_icon)
+drop_frame, drop_label, drop_inner = create_drop_zone(root, "Drag & Drop JPG Files Here", icon=tray_icon)
 drop_frame.drop_target_register(DND_FILES)
 drop_frame.dnd_bind("<<Drop>>", drop_files)
+
+def update_mode_ui(*a):
+    """Update UI colors and labels based on mode."""
+    if mode_var.get():  # Stitch mode
+        root.config(bg="#2a1a1a")
+        title_frame.config(bg="#3a1a1a")
+        title_label.config(text="STITCH MODE", bg="#3a1a1a", fg="#ff6b6b")
+        drop_label.config(text="Drag & Drop JPG Files Here", bg="#2b1a1a", fg="#e6e6e6")
+        drop_frame.config(bg="#2b1a1a", highlightbackground="#6b3a3a")
+        drop_inner.config(bg="#2b1a1a")
+        # Update icon label background
+        for child in drop_inner.winfo_children():
+            if isinstance(child, tk.Label) and child.cget("image"):
+                child.config(bg="#2b1a1a")
+    else:  # Ratio mode
+        root.config(bg="#1a1a1a")
+        title_frame.config(bg="#1a1a1a")
+        title_label.config(text="RATIO MODE", bg="#1a1a1a", fg="#ffd900")
+        drop_label.config(text="Drag & Drop JPG Files Here", bg="#2b2b2b", fg="#e6e6e6")
+        drop_frame.config(bg="#2b2b2b", highlightbackground="#5a5a5a")
+        drop_inner.config(bg="#2b2b2b")
+        # Update icon label background
+        for child in drop_inner.winfo_children():
+            if isinstance(child, tk.Label) and child.cget("image"):
+                child.config(bg="#2b2b2b")
+
+mode_var.trace_add("write", update_mode_ui)
 
 # --- Buttons ---
 button_row = tk.Frame(root)
@@ -319,6 +450,30 @@ def update_ratio_colors(*a):
 
 wide_var.trace_add("write", update_ratio_colors)
 update_ratio_colors()
+
+# --- Mode Toggle ---
+mode_row = tk.Frame(root)
+mode_row.pack(pady=6)
+
+mode_ratio = tk.Label(mode_row, text="Ratio", font=FONT_LARGE)
+mode_ratio.pack(side="left", padx=6)
+
+mode_toggle = ToggleSwitch(mode_row, variable=mode_var)
+mode_toggle.pack(side="left")
+
+mode_stitch = tk.Label(mode_row, text="Stitch", font=FONT_LARGE)
+mode_stitch.pack(side="left", padx=6)
+
+def update_mode_colors(*a):
+    if mode_var.get():
+        mode_ratio.config(fg="#888888")
+        mode_stitch.config(fg="#ff6b6b")
+    else:
+        mode_ratio.config(fg="#ffd900")
+        mode_stitch.config(fg="#888888")
+
+mode_var.trace_add("write", update_mode_colors)
+update_mode_colors()
 
 # --- Status ---
 status_label = tk.Label(root, text="Waiting for files...", font=FONT_LARGE)
