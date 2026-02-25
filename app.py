@@ -27,7 +27,7 @@ FONT_LARGE = ("Arial", 12)
 
 # Available detail fonts
 DETAIL_FONTS = []
-selected_detail_font = "Righteous-Regular.ttf"
+selected_detail_font = "RobotoCondensed.ttf"
 
 def load_available_fonts():
     """Scan resources/fonts directory for .ttf files."""
@@ -209,54 +209,89 @@ OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 # --- EXIF data extraction ---
 def get_photo_details(filepath):
-    """Extract ISO, Shutter Speed (Exposure Time), F-stop, and Focal Length from EXIF data."""
+    """Extract all EXIF metadata: ISO, Shutter Speed, F-stop, Focal Length, Date, Time, Camera Model."""
+    details = {
+        "ISO": "N/A",
+        "Shutter Speed": "N/A",
+        "F-stop": "N/A",
+        "Focal Length": "N/A",
+        "Date": "N/A",
+        "Time": "N/A",
+        "Camera Model": "N/A"
+    }
+    
     try:
-        import struct
-        
-        iso = "ISO: N/A"
-        shutter = "1/?"
-        focal = "?"
-        
         # Try piexif first if available (more reliable for Nikon)
         try:
             import piexif
+            from datetime import datetime
             exif_dict = piexif.load(str(filepath))
             print(f"DEBUG EXIF: Using piexif library")
-            print(f"DEBUG EXIF: Exif data keys: {exif_dict.keys()}")
             
-            # ISO is in "Exif" IFD
+            # 0th IFD (main tags)
+            if "0th" in exif_dict:
+                zeroth_ifd = exif_dict["0th"]
+                # Camera Model (tag 271)
+                if piexif.ImageIFD.Model in zeroth_ifd:
+                    model = zeroth_ifd[piexif.ImageIFD.Model]
+                    if isinstance(model, bytes):
+                        model = model.decode('utf-8', errors='ignore').strip('\x00')
+                    details["Camera Model"] = str(model)
+                    print(f"DEBUG EXIF: Found Camera Model: {details['Camera Model']}")
+            
+            # Exif IFD
             if "Exif" in exif_dict:
                 exif_ifd = exif_dict["Exif"]
-                print(f"DEBUG EXIF: Exif IFD tags: {list(exif_ifd.keys())}")
                 
                 # ISO (tag 34855)
                 if piexif.ExifIFD.ISOSpeedRatings in exif_ifd:
                     iso_val = exif_ifd[piexif.ExifIFD.ISOSpeedRatings]
-                    iso = f"ISO: {iso_val}"
-                    print(f"DEBUG EXIF: Found ISO: {iso}")
+                    details["ISO"] = str(iso_val)
+                    print(f"DEBUG EXIF: Found ISO: {details['ISO']}")
                 
-                # Exposure Time (tag 33434)
+                # Exposure Time / Shutter Speed (tag 33434)
                 if piexif.ExifIFD.ExposureTime in exif_ifd:
                     exposure_val = exif_ifd[piexif.ExifIFD.ExposureTime]
-                    print(f"DEBUG EXIF: Exposure Time raw: {exposure_val}")
                     if isinstance(exposure_val, tuple) and len(exposure_val) == 2:
                         num, denom = exposure_val
                         if denom != 0:
-                            shutter = f"1/{int(denom / num)}"
-                    print(f"DEBUG EXIF: Found Shutter: {shutter}")
+                            details["Shutter Speed"] = f"1/{int(denom / num)}"
+                    print(f"DEBUG EXIF: Found Shutter Speed: {details['Shutter Speed']}")
+                
+                # F-stop / F-number (tag 33437)
+                if piexif.ExifIFD.FNumber in exif_ifd:
+                    fnumber_val = exif_ifd[piexif.ExifIFD.FNumber]
+                    if isinstance(fnumber_val, tuple) and len(fnumber_val) == 2:
+                        num, denom = fnumber_val
+                        if denom != 0:
+                            details["F-stop"] = f"f/{num / denom:.1f}"
+                    print(f"DEBUG EXIF: Found F-stop: {details['F-stop']}")
                 
                 # Focal Length (tag 37386)
                 if piexif.ExifIFD.FocalLength in exif_ifd:
                     focal_val = exif_ifd[piexif.ExifIFD.FocalLength]
-                    print(f"DEBUG EXIF: Focal Length raw: {focal_val}")
                     if isinstance(focal_val, tuple) and len(focal_val) == 2:
                         num, denom = focal_val
                         if denom != 0:
-                            focal = f"{int(num / denom)}mm"
-                    print(f"DEBUG EXIF: Found Focal: {focal}")
+                            details["Focal Length"] = f"{int(num / denom)}mm"
+                    print(f"DEBUG EXIF: Found Focal Length: {details['Focal Length']}")
+                
+                # Date/Time Original (tag 36867)
+                if piexif.ExifIFD.DateTimeOriginal in exif_ifd:
+                    datetime_str = exif_ifd[piexif.ExifIFD.DateTimeOriginal]
+                    if isinstance(datetime_str, bytes):
+                        datetime_str = datetime_str.decode('utf-8', errors='ignore')
+                    # Parse "YYYY:MM:DD HH:MM:SS"
+                    try:
+                        dt_obj = datetime.strptime(datetime_str, "%Y:%m:%d %H:%M:%S")
+                        details["Date"] = dt_obj.strftime("%Y-%m-%d")
+                        details["Time"] = dt_obj.strftime("%H:%M:%S")
+                        print(f"DEBUG EXIF: Found Date: {details['Date']}, Time: {details['Time']}")
+                    except Exception as e:
+                        print(f"DEBUG EXIF: Could not parse datetime: {e}")
             
-            print(f"DEBUG EXIF: Final result (piexif) - {iso}, {shutter}, {focal}")
-            return iso, shutter, focal
+            print(f"DEBUG EXIF: Final result (piexif): {details}")
+            return details
             
         except ImportError:
             print(f"DEBUG EXIF: piexif not available, trying PIL approach")
@@ -264,6 +299,7 @@ def get_photo_details(filepath):
             print(f"DEBUG EXIF: piexif error: {e}, trying PIL approach")
         
         # Fallback to PIL if piexif not available
+        from datetime import datetime
         img = Image.open(filepath)
         exif = img.getexif()
         
@@ -271,30 +307,65 @@ def get_photo_details(filepath):
         
         # Try to get the Exif IFD (tag 34665)
         try:
-            # Method 1: Try accessing IFD directly
-            exif_ifd = exif.get_ifd(0x8825)  # Exif IFD
-            print(f"DEBUG EXIF: Exif IFD (0x8825): {dict(exif_ifd)}")
+            exif_ifd = exif.get_ifd(34665)
+            print(f"DEBUG EXIF: Got Exif IFD from PIL")
+            
+            # ISO (tag 34855)
+            if 34855 in exif_ifd:
+                details["ISO"] = str(exif_ifd[34855])
+            
+            # Exposure Time (tag 33434)
+            if 33434 in exif_ifd:
+                exposure_val = exif_ifd[33434]
+                if isinstance(exposure_val, tuple) and len(exposure_val) == 2:
+                    num, denom = exposure_val
+                    if denom != 0:
+                        details["Shutter Speed"] = f"1/{int(denom / num)}"
+            
+            # F-number (tag 33437)
+            if 33437 in exif_ifd:
+                fnumber_val = exif_ifd[33437]
+                if isinstance(fnumber_val, tuple) and len(fnumber_val) == 2:
+                    num, denom = fnumber_val
+                    if denom != 0:
+                        details["F-stop"] = f"f/{num / denom:.1f}"
+            
+            # Focal Length (tag 37386)
+            if 37386 in exif_ifd:
+                focal_val = exif_ifd[37386]
+                if isinstance(focal_val, tuple) and len(focal_val) == 2:
+                    num, denom = focal_val
+                    if denom != 0:
+                        details["Focal Length"] = f"{int(num / denom)}mm"
+            
+            # Date/Time Original (tag 36867)
+            if 36867 in exif_ifd:
+                datetime_str = exif_ifd[36867]
+                try:
+                    dt_obj = datetime.strptime(datetime_str, "%Y:%m:%d %H:%M:%S")
+                    details["Date"] = dt_obj.strftime("%Y-%m-%d")
+                    details["Time"] = dt_obj.strftime("%H:%M:%S")
+                except Exception as e:
+                    print(f"DEBUG EXIF: Could not parse datetime: {e}")
+            
         except Exception as e:
-            print(f"DEBUG EXIF: Could not access Exif IFD with 0x8825: {e}")
-            exif_ifd = {}
+            print(f"DEBUG EXIF: Could not access Exif IFD: {e}")
         
-        # Try method 2: Look for the IFD pointer
-        if 34665 in exif:
-            print(f"DEBUG EXIF: Found Exif IFD pointer at tag 34665")
-            try:
-                exif_ifd_data = exif.get_ifd(34665)
-                print(f"DEBUG EXIF: Exif IFD data: {dict(exif_ifd_data)}")
-            except Exception as e:
-                print(f"DEBUG EXIF: Error accessing IFD with pointer: {e}")
+        # Camera Model (tag 271 in main IFD)
+        if 271 in exif:
+            model = exif[271]
+            if isinstance(model, bytes):
+                model = model.decode('utf-8', errors='ignore').strip('\x00')
+            details["Camera Model"] = str(model)
         
-        print(f"DEBUG EXIF: Final result (PIL) - {iso}, {shutter}, {focal}")
-        return iso, shutter, focal
+        print(f"DEBUG EXIF: Final result (PIL): {details}")
+        return details
         
     except Exception as e:
         print(f"Error extracting EXIF: {e}")
         import traceback
         traceback.print_exc()
-        return "ISO: N/A", "?", "?"
+        return details
 
 # --- Image border processing ---
 def process_images(filepaths):
@@ -337,8 +408,22 @@ def process_images(filepaths):
         
         if include_details:
             print(f"DEBUG: Processing details for {file.name}")
-            iso, shutter, focal = get_photo_details(file)
-            details_text = f"{iso}  {shutter}  {focal}"
+            all_details = get_photo_details(file)
+            
+            # Build details_text based on selected options
+            details_parts = []
+            for detail_name in ["ISO", "Shutter Speed", "F-stop", "Focal Length", "Date", "Time", "Camera Model"]:
+                if selected_details[detail_name].get():
+                    value = all_details[detail_name]
+                    # Only ISO gets a label; others show just the value
+                    if detail_name == "ISO":
+                        details_parts.append(f"ISO: {value}")
+                    else:
+                        details_parts.append(value)
+            
+            # Use divider if enabled
+            divider = "  |  " if selected_details["Show Divider"].get() else "   "
+            details_text = divider.join(details_parts) if details_parts else ""
             print(f"DEBUG: Details text: {details_text}")
             
             # Add text to image
@@ -444,7 +529,7 @@ def process_images(filepaths):
                     # Reduce font size proportionally and retry
                     scale = (max_height / float(tmp_rot.height))
                     cur_font_size = max(10, int(cur_font_size * scale))
-                    cur_font_size = min(cur_font_size, max_scale)  # Enforce cap
+                    cur_font_size = min(cur_font_size, max_scale_horiz)  # Enforce cap
 
                 # Position inside left padding area (centered within left padding)
                 left_x = max(5, (left_padding - text_img_rotated.width) // 2)
@@ -598,6 +683,16 @@ root.title("Aperture")
 root.geometry("800x620")
 root.minsize(750, 580)
 
+# Center the window on the screen
+root.update_idletasks()
+screen_width = root.winfo_screenwidth()
+screen_height = root.winfo_screenheight()
+window_width = 800
+window_height = 620
+x = (screen_width - window_width) // 2
+y = (screen_height - window_height) // 2
+root.geometry(f"800x620+{x}+{y}")
+
 # Load available fonts early
 load_available_fonts()
 
@@ -617,13 +712,48 @@ root.option_add("*Font", ("Arial", 11))
 mode_var = tk.BooleanVar(value=False)
 
 # --- Title Frame ---
-title_frame = tk.Frame(root, bg="#1a1a1a", height=60)
+title_frame = tk.Frame(root, bg="#1a1a1a", height=56)
 title_frame.pack(fill="x", padx=0, pady=0)
 title_frame.pack_propagate(False)
 
-title_label = tk.Label(title_frame, text="RATIO MODE", font=("Arial", 16, "bold"), 
+title_label = tk.Label(title_frame, text="RATIO", font=("Arial", 16, "bold"), 
                        bg="#1a1a1a", fg="#ffd900")
-title_label.pack(pady=8)
+title_label.pack(pady=20)
+
+# Add a cog icon button to the top-left corner of the title frame
+cog_icon = load_icon("cog.png", size=(24, 24))
+cog_button = tk.Button(title_frame, image=cog_icon, bg="#1a1a1a", activebackground="#1a1a1a", 
+                        borderwidth=0, highlightthickness=0, command=lambda: open_settings_popup())
+cog_button.image = cog_icon  # Keep a reference to avoid garbage collection
+cog_button.place(x=16, y=16)
+
+# Define the settings popup
+selected_details = {
+    "ISO": tk.BooleanVar(value=True),
+    "Shutter Speed": tk.BooleanVar(value=True),
+    "F-stop": tk.BooleanVar(value=True),
+    "Focal Length": tk.BooleanVar(value=True),
+    "Date": tk.BooleanVar(value=False),
+    "Time": tk.BooleanVar(value=False),
+    "Camera Model": tk.BooleanVar(value=False),
+    "Divider": tk.BooleanVar(value=False)
+}
+
+def open_settings_popup():
+    popup = tk.Toplevel(root)
+    popup.title("Details Settings")
+    popup.geometry("300x500")
+    popup.configure(bg="#2b2b2b")
+
+    tk.Label(popup, text="STAMP ELEMENTS:", font=FONT_LARGE, bg="#2b2b2b", fg="#ffd900").pack(pady=10)
+
+    for detail, var in selected_details.items():
+        checkbox = tk.Checkbutton(popup, text=detail, variable=var, font=FONT_NORMAL, bg="#2b2b2b", fg="#e6e6e6", 
+                                  selectcolor="#444444", activebackground="#2b2b2b", activeforeground="#ffd900")
+        checkbox.pack(anchor="w", padx=20, pady=5)
+
+    tk.Button(popup, text="Save", command=popup.destroy, font=FONT_NORMAL, bg="#444444", fg="#e6e6e6", 
+              activebackground="#555555", activeforeground="#ffffff").pack(pady=10)
 
 # --- Drop Zone ---
 drop_frame, drop_label, drop_inner = create_drop_zone(root, "Drag & Drop JPG Files Here", icon=tray_icon)
@@ -635,7 +765,7 @@ def update_mode_ui(*a):
     if mode_var.get():  # Stitch mode
         root.config(bg="#2a1a1a")
         title_frame.config(bg="#3a1a1a")
-        title_label.config(text="STITCH MODE", bg="#3a1a1a", fg="#ff6b6b")
+        title_label.config(text="STITCH", bg="#3a1a1a", fg="#ff6b6b")
         drop_label.config(text="Drag & Drop JPG Files Here", bg="#2b1a1a", fg="#e6e6e6")
         drop_frame.config(bg="#2b1a1a", highlightbackground="#6b3a3a")
         drop_inner.config(bg="#2b1a1a")
@@ -652,7 +782,7 @@ def update_mode_ui(*a):
     else:  # Ratio mode
         root.config(bg="#1a1a1a")
         title_frame.config(bg="#1a1a1a")
-        title_label.config(text="RATIO MODE", bg="#1a1a1a", fg="#ffd900")
+        title_label.config(text="RATIO", bg="#1a1a1a", fg="#ffd900")
         drop_label.config(text="Drag & Drop JPG Files Here", bg="#2b2b2b", fg="#e6e6e6")
         drop_frame.config(bg="#2b2b2b", highlightbackground="#5a5a5a")
         drop_inner.config(bg="#2b2b2b")
