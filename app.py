@@ -2,11 +2,12 @@ import tkinter as tk
 from tkinterdnd2 import DND_FILES, TkinterDnD
 from tkinter import messagebox
 from tkinter import font as tk_font
-from PIL import Image, ImageTk, ImageFont
+from PIL import Image, ImageTk, ImageFont, ImageDraw
 from pathlib import Path
 import shutil
 import sys
 import os
+from PIL.Image import Exif
 try:
     import sv_ttk
 except ImportError:
@@ -23,6 +24,18 @@ CUSTOM_FONT_NAME = "Righteous"  # Change this to your installed font name, or No
 FONT_SMALL = ("Arial", 10)
 FONT_NORMAL = ("Arial", 11)
 FONT_LARGE = ("Arial", 12)
+
+# Available detail fonts
+DETAIL_FONTS = []
+selected_detail_font = "Righteous-Regular.ttf"
+
+def load_available_fonts():
+    """Scan resources/fonts directory for .ttf files."""
+    global DETAIL_FONTS
+    fonts_dir = Path(resource_path("resources/fonts"))
+    if fonts_dir.exists():
+        DETAIL_FONTS = sorted([f.name for f in fonts_dir.glob("*.ttf")])
+    return DETAIL_FONTS
 
 def init_fonts():
     global FONT_SMALL, FONT_NORMAL, FONT_LARGE
@@ -194,6 +207,95 @@ OUTPUT_DIR = WORK_DIR.parent / "Edited" / "Bordered"   # <-- NEW location
 NEF_DIR.mkdir(exist_ok=True)
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
+# --- EXIF data extraction ---
+def get_photo_details(filepath):
+    """Extract ISO, Shutter Speed (Exposure Time), F-stop, and Focal Length from EXIF data."""
+    try:
+        import struct
+        
+        iso = "ISO: N/A"
+        shutter = "1/?"
+        focal = "?"
+        
+        # Try piexif first if available (more reliable for Nikon)
+        try:
+            import piexif
+            exif_dict = piexif.load(str(filepath))
+            print(f"DEBUG EXIF: Using piexif library")
+            print(f"DEBUG EXIF: Exif data keys: {exif_dict.keys()}")
+            
+            # ISO is in "Exif" IFD
+            if "Exif" in exif_dict:
+                exif_ifd = exif_dict["Exif"]
+                print(f"DEBUG EXIF: Exif IFD tags: {list(exif_ifd.keys())}")
+                
+                # ISO (tag 34855)
+                if piexif.ExifIFD.ISOSpeedRatings in exif_ifd:
+                    iso_val = exif_ifd[piexif.ExifIFD.ISOSpeedRatings]
+                    iso = f"ISO: {iso_val}"
+                    print(f"DEBUG EXIF: Found ISO: {iso}")
+                
+                # Exposure Time (tag 33434)
+                if piexif.ExifIFD.ExposureTime in exif_ifd:
+                    exposure_val = exif_ifd[piexif.ExifIFD.ExposureTime]
+                    print(f"DEBUG EXIF: Exposure Time raw: {exposure_val}")
+                    if isinstance(exposure_val, tuple) and len(exposure_val) == 2:
+                        num, denom = exposure_val
+                        if denom != 0:
+                            shutter = f"1/{int(denom / num)}"
+                    print(f"DEBUG EXIF: Found Shutter: {shutter}")
+                
+                # Focal Length (tag 37386)
+                if piexif.ExifIFD.FocalLength in exif_ifd:
+                    focal_val = exif_ifd[piexif.ExifIFD.FocalLength]
+                    print(f"DEBUG EXIF: Focal Length raw: {focal_val}")
+                    if isinstance(focal_val, tuple) and len(focal_val) == 2:
+                        num, denom = focal_val
+                        if denom != 0:
+                            focal = f"{int(num / denom)}mm"
+                    print(f"DEBUG EXIF: Found Focal: {focal}")
+            
+            print(f"DEBUG EXIF: Final result (piexif) - {iso}, {shutter}, {focal}")
+            return iso, shutter, focal
+            
+        except ImportError:
+            print(f"DEBUG EXIF: piexif not available, trying PIL approach")
+        except Exception as e:
+            print(f"DEBUG EXIF: piexif error: {e}, trying PIL approach")
+        
+        # Fallback to PIL if piexif not available
+        img = Image.open(filepath)
+        exif = img.getexif()
+        
+        print(f"DEBUG EXIF: Using PIL, main EXIF tags: {list(exif.keys())}")
+        
+        # Try to get the Exif IFD (tag 34665)
+        try:
+            # Method 1: Try accessing IFD directly
+            exif_ifd = exif.get_ifd(0x8825)  # Exif IFD
+            print(f"DEBUG EXIF: Exif IFD (0x8825): {dict(exif_ifd)}")
+        except Exception as e:
+            print(f"DEBUG EXIF: Could not access Exif IFD with 0x8825: {e}")
+            exif_ifd = {}
+        
+        # Try method 2: Look for the IFD pointer
+        if 34665 in exif:
+            print(f"DEBUG EXIF: Found Exif IFD pointer at tag 34665")
+            try:
+                exif_ifd_data = exif.get_ifd(34665)
+                print(f"DEBUG EXIF: Exif IFD data: {dict(exif_ifd_data)}")
+            except Exception as e:
+                print(f"DEBUG EXIF: Error accessing IFD with pointer: {e}")
+        
+        print(f"DEBUG EXIF: Final result (PIL) - {iso}, {shutter}, {focal}")
+        return iso, shutter, focal
+        
+    except Exception as e:
+        print(f"Error extracting EXIF: {e}")
+        import traceback
+        traceback.print_exc()
+        return "ISO: N/A", "?", "?"
+
 # --- Image border processing ---
 def process_images(filepaths):
     status_label.config(text="Processing...")
@@ -221,6 +323,143 @@ def process_images(filepaths):
         new_img = Image.new("RGB", (new_w, new_h), (255, 255, 255))
         offset = ((new_w - w) // 2, (new_h - h) // 2)
         new_img.paste(img, offset)
+
+        # Add photo details if enabled
+        try:
+            include_details = details_var.get()
+            print(f"DEBUG: details_var.get() = {include_details}")
+        except NameError as e:
+            print(f"DEBUG: NameError getting details_var: {e}")
+            include_details = False
+        except Exception as e:
+            print(f"DEBUG: Error getting details_var: {e}")
+            include_details = False
+        
+        if include_details:
+            print(f"DEBUG: Processing details for {file.name}")
+            iso, shutter, focal = get_photo_details(file)
+            details_text = f"{iso}  {shutter}  {focal}"
+            print(f"DEBUG: Details text: {details_text}")
+            
+            # Add text to image
+            draw = ImageDraw.Draw(new_img)
+            font = None
+            try:
+                # Try to use selected detail font
+                font_path = resource_path(f"resources/fonts/{selected_detail_font}")
+                print(f"DEBUG: Attempting to load font from: {font_path}")
+                font = ImageFont.truetype(font_path, 20)
+                print(f"DEBUG: Successfully loaded TrueType font")
+            except Exception as e:
+                print(f"DEBUG: Failed to load TrueType font: {e}")
+                print(f"DEBUG: Falling back to default font")
+                font = ImageFont.load_default()
+            
+            # Determine padding dimensions
+            h_padding = new_w - w  # Horizontal padding (left + right)
+            v_padding = new_h - h  # Vertical padding (top + bottom)
+            
+            print(f"DEBUG: Image dimensions - original: {w}x{h}, new: {new_w}x{new_h}")
+            print(f"DEBUG: Padding - horizontal: {h_padding}, vertical: {v_padding}")
+            
+            # Calculate font size based on padding
+            max_scale_vert = 50
+            max_scale_horiz = 100
+            if use_wide:
+                # Wide mode: padding is vertical, scale font based on vertical padding
+                available_space = v_padding // 2
+                font_size = max(12, (available_space // 8))  # Use ~12% of padding height
+                font_size = min(font_size, max_scale_vert)  # Cap font size to max_scale_vert
+                print(f"DEBUG: Wide mode - vertical padding: {v_padding}, font size: {font_size}")
+            else:
+                # 4:5 mode: padding is horizontal, scale font based on horizontal padding
+                available_space = h_padding // 2
+                font_size = max(12, (available_space // 4))  # Use ~12% of padding width
+                font_size = min(font_size, max_scale_horiz)  # Cap font size to max_scale_horiz
+                print(f"DEBUG: 4:5 mode - horizontal padding: {h_padding}, font size: {font_size}")
+            
+            # Reload font with calculated size
+            try:
+                font_path = resource_path(f"resources/fonts/{selected_detail_font}")
+                font = ImageFont.truetype(font_path, font_size)
+                print(f"DEBUG: Reloaded font with size {font_size}")
+            except Exception as e:
+                print(f"DEBUG: Failed to reload font at size {font_size}: {e}")
+                font = ImageFont.load_default()
+
+            # Get text bounding box to measure it
+            bbox = draw.textbbox((0, 0), details_text, font=font)
+            text_width = bbox[2] - bbox[0]
+            text_height = bbox[3] - bbox[1]
+            print(f"DEBUG: Text dimensions - width: {text_width}, height: {text_height}")
+
+            # Calculate left and bottom padding (each side)
+            left_padding = (new_w - w) // 2
+            bottom_padding = (new_h - h) // 2
+            print(f"DEBUG: Side paddings - left: {left_padding}, bottom: {bottom_padding}")
+
+            if left_padding > bottom_padding:
+                # Horizontal padding is larger: place text on left side, reading upwards
+                print(f"DEBUG: More horizontal padding - placing text on left side vertically")
+                # Create text image (width x height) then rotate.
+                # If rotated text is taller than the image, reduce font size until it fits.
+                pad = 8
+                max_height = new_h - 20
+                attempt = 0
+                max_attempts = 6
+                cur_font_size = font_size
+                while True:
+                    attempt += 1
+                    try:
+                        tmp_font = ImageFont.truetype(resource_path(f"resources/fonts/{selected_detail_font}"), max(10, cur_font_size))
+                    except Exception:
+                        tmp_font = ImageFont.load_default()
+
+                    # Recompute text bbox for the current font to avoid clipping
+                    measure_img = Image.new("RGBA", (10, 10), (255, 255, 255, 0))
+                    measure_dd = ImageDraw.Draw(measure_img)
+                    try:
+                        bbox = measure_dd.textbbox((0, 0), details_text, font=tmp_font)
+                    except Exception:
+                        # fallback to textsize if textbbox not available
+                        w, h = measure_dd.textsize(details_text, font=tmp_font)
+                        bbox = (0, 0, w, h)
+
+                    text_w = bbox[2] - bbox[0]
+                    text_h = bbox[3] - bbox[1]
+                    tmp_draw_img = Image.new("RGBA", (text_w + pad, text_h + pad), (255, 255, 255, 0))
+                    tmp_dd = ImageDraw.Draw(tmp_draw_img)
+                    # draw at offset to respect bbox origin
+                    draw_x = pad // 2 - bbox[0]
+                    draw_y = pad // 2 - bbox[1]
+                    tmp_dd.text((draw_x, draw_y), details_text, fill="black", font=tmp_font)
+                    tmp_rot = tmp_draw_img.rotate(90, expand=True)
+
+                    if tmp_rot.height <= max_height or cur_font_size <= 10 or attempt >= max_attempts:
+                        # Accept this size
+                        text_img_rotated = tmp_rot
+                        font = tmp_font
+                        text_img_final = tmp_draw_img
+                        break
+                    # Reduce font size proportionally and retry
+                    scale = (max_height / float(tmp_rot.height))
+                    cur_font_size = max(10, int(cur_font_size * scale))
+                    cur_font_size = min(cur_font_size, max_scale)  # Enforce cap
+
+                # Position inside left padding area (centered within left padding)
+                left_x = max(5, (left_padding - text_img_rotated.width) // 2)
+                left_y = (new_h - text_img_rotated.height) // 2
+
+                print(f"DEBUG: Pasting rotated text at ({left_x}, {left_y}) size {text_img_rotated.size} after {attempt} attempts")
+                new_img.paste(text_img_rotated, (left_x, left_y), text_img_rotated)
+            else:
+                # Vertical padding is larger or equal: place text at top-right of bottom padding
+                print(f"DEBUG: More vertical padding - placing text at top-right of bottom padding")
+                margin = 25
+                x = new_w - text_width - margin
+                y = h + bottom_padding + margin  # Top of bottom padding area with margin
+                print(f"DEBUG: Drawing text at ({x}, {y})")
+                draw.text((x, y), details_text, fill="black", font=font)
 
         out_path = OUTPUT_DIR / file.name
         new_img.save(out_path, "JPEG")
@@ -359,6 +598,9 @@ root.title("Aperture")
 root.geometry("800x620")
 root.minsize(750, 580)
 
+# Load available fonts early
+load_available_fonts()
+
 # Initialize fonts after root window exists
 init_fonts()
 
@@ -401,6 +643,12 @@ def update_mode_ui(*a):
         for child in drop_inner.winfo_children():
             if isinstance(child, tk.Label) and child.cget("image"):
                 child.config(bg="#2b1a1a")
+        # Update toggle frames and buttons backgrounds
+        toggles_frame.config(bg="#2a1a1a")
+        ratio_row.config(bg="#2a1a1a")
+        mode_row.config(bg="#2a1a1a")
+        details_row.config(bg="#2a1a1a")
+        empty_row.config(bg="#2a1a1a")
     else:  # Ratio mode
         root.config(bg="#1a1a1a")
         title_frame.config(bg="#1a1a1a")
@@ -412,6 +660,12 @@ def update_mode_ui(*a):
         for child in drop_inner.winfo_children():
             if isinstance(child, tk.Label) and child.cget("image"):
                 child.config(bg="#2b2b2b")
+        # Update toggle frames and buttons backgrounds
+        toggles_frame.config(bg="#1a1a1a")
+        ratio_row.config(bg="#1a1a1a")
+        mode_row.config(bg="#1a1a1a")
+        details_row.config(bg="#1a1a1a")
+        empty_row.config(bg="#1a1a1a")
 
 mode_var.trace_add("write", update_mode_ui)
 
@@ -425,11 +679,20 @@ btn_match.grid(row=0, column=0, padx=8)
 btn_move = modern_button(button_row, "Move NEFs", move_nefs, icon=move_icon)
 btn_move.grid(row=0, column=1, padx=8)
 
-# --- Ratio Toggle ---
-wide_var = tk.BooleanVar(value=False)
+# --- Declare toggle frames early for update_mode_ui ---
+toggles_frame = tk.Frame(root)
+ratio_row = tk.Frame(toggles_frame)
+mode_row = tk.Frame(toggles_frame)
+details_row = tk.Frame(toggles_frame)
+empty_row = tk.Frame(toggles_frame)
 
-ratio_row = tk.Frame(root)
-ratio_row.pack(pady=8)
+# --- Toggles Grid (2x2) ---
+toggles_frame.pack(pady=8)
+
+# --- Row 1: Ratio Toggle ---
+ratio_row.grid(row=0, column=0, padx=12, pady=6)
+
+wide_var = tk.BooleanVar(value=False)
 
 ratio_45 = tk.Label(ratio_row, text="4:5", font=FONT_LARGE)
 ratio_45.pack(side="left", padx=6)
@@ -451,9 +714,8 @@ def update_ratio_colors(*a):
 wide_var.trace_add("write", update_ratio_colors)
 update_ratio_colors()
 
-# --- Mode Toggle ---
-mode_row = tk.Frame(root)
-mode_row.pack(pady=6)
+# --- Row 1: Mode Toggle (Ratio/Stitch) ---
+mode_row.grid(row=0, column=1, padx=12, pady=6)
 
 mode_ratio = tk.Label(mode_row, text="Ratio", font=FONT_LARGE)
 mode_ratio.pack(side="left", padx=6)
@@ -474,6 +736,115 @@ def update_mode_colors(*a):
 
 mode_var.trace_add("write", update_mode_colors)
 update_mode_colors()
+
+# --- Row 2: Photo Details Toggle ---
+details_var = tk.BooleanVar(value=False)
+
+details_row.grid(row=1, column=0, padx=12, pady=6)
+
+details_off = tk.Label(details_row, text="Clean", font=FONT_LARGE)
+details_off.pack(side="left", padx=6)
+
+details_toggle = ToggleSwitch(details_row, variable=details_var)
+details_toggle.pack(side="left")
+
+details_on = tk.Label(details_row, text="Stamped", font=FONT_LARGE)
+details_on.pack(side="left", padx=6)
+
+def update_details_colors(*a):
+    if details_var.get():
+        details_off.config(fg="#888888")
+        details_on.config(fg="#4ade80")
+    else:
+        details_off.config(fg="#ffd900")
+        details_on.config(fg="#888888")
+
+details_var.trace_add("write", update_details_colors)
+update_details_colors()
+
+# --- Row 2: Font Selector ---
+empty_row.grid(row=1, column=1, padx=12, pady=6)
+
+# Create display names without .ttf extension, but keep full names for internal use
+font_display_names = [f.replace(".ttf", "") for f in DETAIL_FONTS]
+display_to_full = {display: full for display, full in zip(font_display_names, DETAIL_FONTS)}
+
+font_label = tk.Label(empty_row, text="", font=FONT_LARGE, fg="#888888")
+font_label.pack(side="left", padx=6)
+
+# Create a styled combobox using ttk if available, else use tk.OptionMenu
+font_combo = None
+font_menu = None
+try:
+    from tkinter import ttk
+    # Configure ttk.Combobox style for disabled appearance
+    style = ttk.Style()
+    style.configure("Disabled.TCombobox", 
+                   foreground="#888888",
+                   fieldbackground="#2b2b2b")
+    
+    display_value = selected_detail_font.replace(".ttf", "")
+    font_var = tk.StringVar(value=display_value)
+    font_combo = ttk.Combobox(empty_row, textvariable=font_var, values=font_display_names, 
+                               state="disabled", width=20, font=FONT_LARGE, style="Disabled.TCombobox")
+    font_combo.pack(side="left", padx=6)
+    font_combo.selection_clear()  # Remove blue selection highlight
+    
+    def on_font_change(*args):
+        global selected_detail_font
+        display_name = font_var.get()
+        selected_detail_font = display_to_full.get(display_name, selected_detail_font)
+        print(f"DEBUG: Selected font: {selected_detail_font}")
+    
+    font_var.trace_add("write", on_font_change)
+except ImportError:
+    # Fallback to tk.OptionMenu if ttk is not available
+    display_value = selected_detail_font.replace(".ttf", "")
+    font_var = tk.StringVar(value=display_value)
+    font_menu = tk.OptionMenu(empty_row, font_var, *font_display_names, 
+                               command=lambda x: globals().__setitem__('selected_detail_font', display_to_full.get(x, selected_detail_font)))
+    font_menu.config(font=FONT_LARGE, state="disabled")
+    font_menu.pack(side="left", padx=6)
+
+# Update font selector state based on Details toggle
+def update_font_selector_state(*a):
+    if details_var.get():
+        font_label.config(fg="#ffd900")
+        if font_combo:
+            font_combo.config(state="readonly", style="")  # Use default style when enabled
+        if font_menu:
+            font_menu.config(state="normal", fg="#e6e6e6")
+    else:
+        font_label.config(fg="#888888")
+        if font_combo:
+            font_combo.config(state="disabled", style="Disabled.TCombobox")  # Use disabled style
+        if font_menu:
+            font_menu.config(state="disabled", fg="#888888")
+
+details_var.trace_add("write", update_font_selector_state)
+
+# Hide/show details and font rows based on mode (keep space in layout)
+def update_mode_visibility(*a):
+    if mode_var.get():  # Stitch mode - hide children but keep row space
+        details_off.pack_forget()
+        details_toggle.pack_forget()
+        details_on.pack_forget()
+        font_label.pack_forget()
+        if font_combo:
+            font_combo.pack_forget()
+        if font_menu:
+            font_menu.pack_forget()
+    else:  # Ratio mode - show children
+        details_off.pack(side="left", padx=6)
+        details_toggle.pack(side="left")
+        details_on.pack(side="left", padx=6)
+        font_label.pack(side="left", padx=6)
+        if font_combo:
+            font_combo.pack(side="left", padx=6)
+        if font_menu:
+            font_menu.pack(side="left", padx=6)
+
+mode_var.trace_add("write", update_mode_visibility)
 
 # --- Status ---
 status_label = tk.Label(root, text="Waiting for files...", font=FONT_LARGE)
