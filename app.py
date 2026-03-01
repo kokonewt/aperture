@@ -7,6 +7,9 @@ from pathlib import Path
 import shutil
 import sys
 import os
+from datetime import datetime
+import json
+import threading
 from PIL.Image import Exif
 try:
     import sv_ttk
@@ -367,6 +370,56 @@ def get_photo_details(filepath):
         traceback.print_exc()
         return details
 
+# --- Preview Window ---
+def show_preview_window(image, output_path, original_filename):
+    """Display a preview window for the processed image with Save/Decline buttons."""
+    preview = tk.Toplevel(root)
+    preview.title(f"Preview - {original_filename}")
+    
+    # Resize image to fit window (max 1200x900)
+    display_img = image.copy()
+    max_w, max_h = 1200, 900
+    if display_img.width > max_w or display_img.height > max_h:
+        display_img.thumbnail((max_w, max_h), Image.Resampling.LANCZOS)
+    
+    # Convert to PhotoImage
+    photo = ImageTk.PhotoImage(display_img)
+    
+    # Display image
+    img_label = tk.Label(preview, image=photo, bg="#2b2b2b")
+    img_label.image = photo  # Keep a reference
+    img_label.pack(pady=10, padx=10)
+    
+    # Track user choice
+    result = {"save": False}
+    
+    def on_save():
+        image.save(output_path, "JPEG")
+        result["save"] = True
+        preview.destroy()
+        status_label.config(text="Image saved!")
+        root.update_idletasks()
+    
+    def on_decline():
+        result["save"] = False
+        preview.destroy()
+        status_label.config(text="Image declined")
+        root.update_idletasks()
+    
+    # Buttons frame
+    button_frame = tk.Frame(preview, bg="#2b2b2b")
+    button_frame.pack(pady=10)
+    
+    save_btn = modern_button(button_frame, "Save", on_save)
+    save_btn.pack(side="left", padx=5)
+    
+    decline_btn = modern_button(button_frame, "Decline", on_decline)
+    decline_btn.pack(side="left", padx=5)
+    
+    preview.configure(bg="#2b2b2b")
+    preview.resizable(True, True)
+    preview.geometry("1300x1050")
+
 # --- Image border processing ---
 def process_images(filepaths):
     status_label.config(text="Processing...")
@@ -447,21 +500,17 @@ def process_images(filepaths):
             print(f"DEBUG: Image dimensions - original: {w}x{h}, new: {new_w}x{new_h}")
             print(f"DEBUG: Padding - horizontal: {h_padding}, vertical: {v_padding}")
             
-            # Calculate font size based on padding
-            max_scale_vert = 50
-            max_scale_horiz = 100
+            # Calculate font size based on settings (percentage of FINAL image dimension with white bars)
             if use_wide:
-                # Wide mode: padding is vertical, scale font based on vertical padding
-                available_space = v_padding // 2
-                font_size = max(12, (available_space // 8))  # Use ~12% of padding height
-                font_size = min(font_size, max_scale_vert)  # Cap font size to max_scale_vert
-                print(f"DEBUG: Wide mode - vertical padding: {v_padding}, font size: {font_size}")
+                # Wide mode: text on bottom, use percentage of FINAL image height (includes white bars)
+                percentage = font_size_bottom.get() / 100.0
+                font_size = max(10, int(new_h * percentage))
+                print(f"DEBUG: Wide mode - using {font_size_bottom.get():.1f}% of final height ({new_h}px) = {font_size}px")
             else:
-                # 4:5 mode: padding is horizontal, scale font based on horizontal padding
-                available_space = h_padding // 2
-                font_size = max(12, (available_space // 4))  # Use ~12% of padding width
-                font_size = min(font_size, max_scale_horiz)  # Cap font size to max_scale_horiz
-                print(f"DEBUG: 4:5 mode - horizontal padding: {h_padding}, font size: {font_size}")
+                # 4:5 mode: text on side, use percentage of FINAL image width (includes white bars)
+                percentage = font_size_left.get() / 100.0
+                font_size = max(10, int(new_w * percentage))
+                print(f"DEBUG: 4:5 mode - using {font_size_left.get():.1f}% of final width ({new_w}px) = {font_size}px")
             
             # Reload font with calculated size
             try:
@@ -547,9 +596,22 @@ def process_images(filepaths):
                 draw.text((x, y), details_text, fill="black", font=font)
 
         out_path = OUTPUT_DIR / file.name
-        new_img.save(out_path, "JPEG")
+        
+        # Add _Stamped suffix if details were added to the image
+        if include_details and details_text:
+            # Insert _Stamped before the file extension
+            out_path = OUTPUT_DIR / f"{file.stem}_Stamped{file.suffix}"
+        
+        # Check if preview is enabled
+        if show_preview.get():
+            show_preview_window(new_img, out_path, file.name)
+        else:
+            new_img.save(out_path, "JPEG")
 
-    status_label.config(text=f"Processed {len(filepaths)} images")
+    if show_preview.get():
+        status_label.config(text="Preview completed - check preview windows")
+    else:
+        status_label.config(text=f"Processed {len(filepaths)} images")
 
 def drop_files(event):
     raw = event.data
@@ -736,24 +798,160 @@ selected_details = {
     "Date": tk.BooleanVar(value=False),
     "Time": tk.BooleanVar(value=False),
     "Camera Model": tk.BooleanVar(value=False),
-    "Divider": tk.BooleanVar(value=False)
+    "Show Divider": tk.BooleanVar(value=False)
 }
 
+# Misc settings
+show_preview = tk.BooleanVar(value=False)
+
+# Font size percentages (percentage of image dimension)
+font_size_bottom = tk.DoubleVar(value=3.0)   # For bottom text (percentage of final image height with bars)
+font_size_left = tk.DoubleVar(value=3.0)     # For left text (percentage of final image width with bars)
+
+# Settings persistence
+SETTINGS_FILE = Path(resource_path("settings.json"))
+
+def load_settings():
+    """Load settings from JSON file."""
+    if SETTINGS_FILE.exists():
+        try:
+            with open(SETTINGS_FILE, 'r') as f:
+                settings = json.load(f)
+            
+            # Load boolean variables
+            for key, var in selected_details.items():
+                if key in settings.get("selected_details", {}):
+                    var.set(settings["selected_details"][key])
+            
+            # Load show preview
+            if "show_preview" in settings:
+                show_preview.set(settings["show_preview"])
+            
+            # Load font sizes
+            if "font_size_bottom" in settings:
+                font_size_bottom.set(settings["font_size_bottom"])
+            if "font_size_left" in settings:
+                font_size_left.set(settings["font_size_left"])
+        except Exception as e:
+            print(f"Error loading settings: {e}")
+
+def save_settings():
+    """Save settings to JSON file."""
+    try:
+        settings = {
+            "selected_details": {key: var.get() for key, var in selected_details.items()},
+            "show_preview": show_preview.get(),
+            "font_size_bottom": font_size_bottom.get(),
+            "font_size_left": font_size_left.get()
+        }
+        
+        with open(SETTINGS_FILE, 'w') as f:
+            json.dump(settings, f, indent=2)
+    except Exception as e:
+        print(f"Error saving settings: {e}")
+
+# Initialize settings_window global BEFORE the function
+settings_window = None
+
 def open_settings_popup():
+    """Open settings popup to the right of the main window."""
+    global settings_window
+    
+    # If window already exists, bring it to front
+    if settings_window is not None and settings_window.winfo_exists():
+        settings_window.lift()
+        settings_window.focus()
+        return
+    
     popup = tk.Toplevel(root)
+    settings_window = popup
     popup.title("Details Settings")
-    popup.geometry("300x500")
+    popup_width = 300
+    popup_height = 750
+    
+    # Position popup to the left of the main window
+    root_x = root.winfo_x()
+    root_y = root.winfo_y()
+    popup_x = root_x - popup_width
+    popup_y = root_y
+    
+    popup.geometry(f"{popup_width}x{popup_height}+{popup_x}+{popup_y}")
     popup.configure(bg="#2b2b2b")
 
-    tk.Label(popup, text="STAMP ELEMENTS:", font=FONT_LARGE, bg="#2b2b2b", fg="#ffd900").pack(pady=10)
+    # Create scrollable frame
+    canvas = tk.Canvas(popup, bg="#2b2b2b", highlightthickness=0)
+    scrollbar = tk.Scrollbar(popup, orient="vertical", command=canvas.yview)
+    scrollable_frame = tk.Frame(canvas, bg="#2b2b2b")
+    
+    scrollable_frame.bind(
+        "<Configure>",
+        lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
+    )
+    
+    canvas.create_window((0, 0), window=scrollable_frame, anchor="nw")
+    canvas.configure(yscrollcommand=scrollbar.set)
+    
+    canvas.pack(side="left", fill="both", expand=True)
+    scrollbar.pack(side="right", fill="y")
+
+    tk.Label(scrollable_frame, text="STAMP ELEMENTS:", font=FONT_LARGE, bg="#2b2b2b", fg="#ffd900").pack(pady=10)
 
     for detail, var in selected_details.items():
-        checkbox = tk.Checkbutton(popup, text=detail, variable=var, font=FONT_NORMAL, bg="#2b2b2b", fg="#e6e6e6", 
+        checkbox = tk.Checkbutton(scrollable_frame, text=detail, variable=var, font=FONT_NORMAL, bg="#2b2b2b", fg="#e6e6e6", 
                                   selectcolor="#444444", activebackground="#2b2b2b", activeforeground="#ffd900")
         checkbox.pack(anchor="w", padx=20, pady=5)
 
-    tk.Button(popup, text="Save", command=popup.destroy, font=FONT_NORMAL, bg="#444444", fg="#e6e6e6", 
+    # MISC section
+    tk.Label(scrollable_frame, text="MISC:", font=FONT_LARGE, bg="#2b2b2b", fg="#ffd900").pack(pady=(15, 10))
+    preview_checkbox = tk.Checkbutton(scrollable_frame, text="Show Preview", variable=show_preview, font=FONT_NORMAL, bg="#2b2b2b", fg="#e6e6e6", 
+                                      selectcolor="#444444", activebackground="#2b2b2b", activeforeground="#ffd900")
+    preview_checkbox.pack(anchor="w", padx=20, pady=5)
+    
+    # Font size section
+    tk.Label(scrollable_frame, text="FONT SIZE:", font=FONT_LARGE, bg="#2b2b2b", fg="#ffd900").pack(pady=(15, 10))
+    
+    # Bottom text font size slider
+    bottom_label_frame = tk.Frame(scrollable_frame, bg="#2b2b2b")
+    bottom_label_frame.pack(fill="x", padx=20, pady=5)
+    
+    tk.Label(bottom_label_frame, text="Bottom Text %:", font=FONT_NORMAL, bg="#2b2b2b", fg="#e6e6e6").pack(side="left")
+    bottom_value_label = tk.Label(bottom_label_frame, text=f"{font_size_bottom.get():.1f}%", font=FONT_NORMAL, bg="#2b2b2b", fg="#ffd900")
+    bottom_value_label.pack(side="right")
+    
+    def update_bottom_label(val):
+        bottom_value_label.config(text=f"{float(val):.1f}%")
+    
+    bottom_slider = tk.Scale(scrollable_frame, from_=1, to=5, orient="horizontal", variable=font_size_bottom,
+                            bg="#3a3a3a", fg="#ffd900", troughcolor="#1a1a1a", highlightthickness=0,
+                            resolution=0.1, command=update_bottom_label)
+    bottom_slider.pack(fill="x", padx=20, pady=5)
+    
+    # Left text font size slider
+    left_label_frame = tk.Frame(scrollable_frame, bg="#2b2b2b")
+    left_label_frame.pack(fill="x", padx=20, pady=5)
+    
+    tk.Label(left_label_frame, text="Left Text %:", font=FONT_NORMAL, bg="#2b2b2b", fg="#e6e6e6").pack(side="left")
+    left_value_label = tk.Label(left_label_frame, text=f"{font_size_left.get():.1f}%", font=FONT_NORMAL, bg="#2b2b2b", fg="#ffd900")
+    left_value_label.pack(side="right")
+    
+    def update_left_label(val):
+        left_value_label.config(text=f"{float(val):.1f}%")
+    
+    left_slider = tk.Scale(scrollable_frame, from_=1, to=5, orient="horizontal", variable=font_size_left,
+                          bg="#3a3a3a", fg="#ffd900", troughcolor="#1a1a1a", highlightthickness=0,
+                          resolution=0.1, command=update_left_label)
+    left_slider.pack(fill="x", padx=20, pady=5)
+
+    tk.Button(popup, text="Save", command=lambda: (save_settings(), popup.destroy()), font=FONT_NORMAL, bg="#444444", fg="#e6e6e6", 
               activebackground="#555555", activeforeground="#ffffff").pack(pady=10)
+    
+    # Handle window close
+    def on_closing():
+        global settings_window
+        settings_window = None
+        popup.destroy()
+    
+    popup.protocol("WM_DELETE_WINDOW", on_closing)
 
 # --- Drop Zone ---
 drop_frame, drop_label, drop_inner = create_drop_zone(root, "Drag & Drop JPG Files Here", icon=tray_icon)
@@ -808,6 +1006,392 @@ btn_match.grid(row=0, column=0, padx=8)
 
 btn_move = modern_button(button_row, "Move NEFs", move_nefs, icon=move_icon)
 btn_move.grid(row=0, column=1, padx=8)
+
+# --- Explorer Popup Window ---
+explorer_window = None
+
+def open_explorer_popup():
+    """Open a file explorer popup window to the right of the main window."""
+    global explorer_window
+    
+    # If window already exists, bring it to front
+    if explorer_window is not None and explorer_window.winfo_exists():
+        explorer_window.lift()
+        explorer_window.focus()
+        return
+    
+    # Create new window
+    explorer_window = tk.Toplevel(root)
+    explorer_window.title("Edited Images")
+    explorer_window.geometry("500x750")
+    
+    # Position to the right of main window
+    root_x = root.winfo_x()
+    root_width = root.winfo_width()
+    root_y = root.winfo_y()
+    explorer_window.geometry(f"+{root_x + root_width + 10}+{root_y}")
+    
+    # Configure window styling
+    explorer_window.config(bg="#1a1a1a")
+    
+    # Edited folder path
+    EDITED_DIR = Path(r"C:\Users\Koshi\Pictures\Wireless Transmitter Utility\Z50_2 2024920\DCIM\Edited")
+    
+    # --- Path display ---
+    path_frame = tk.Frame(explorer_window, bg="#2b2b2b")
+    path_frame.pack(fill="x", padx=8, pady=8)
+    
+    path_label = tk.Label(path_frame, text=f"? Edited Images", 
+                          font=FONT_SMALL, fg="#ffd900", bg="#2b2b2b")
+    path_label.pack(anchor="w")
+    
+    # --- Buttons frame ---
+    nav_frame = tk.Frame(explorer_window, bg="#1a1a1a")
+    nav_frame.pack(fill="x", padx=8, pady=4)
+    
+    # Load folder icon for the button
+    folder_icon = load_icon("folder.png", size=(16, 16))
+    
+    # Create Open Folder button with icon
+    open_folder_frame = tk.Frame(nav_frame, bg="#3a3a3a", bd=1, relief="ridge")
+    open_folder_frame.pack(side="left", padx=4, pady=4)
+    
+    if folder_icon:
+        icon_lbl = tk.Label(open_folder_frame, image=folder_icon, bg="#3a3a3a")
+        icon_lbl.pack(side="left", padx=(6, 2))
+    
+    open_folder_txt = tk.Label(open_folder_frame, text="Open Folder", font=FONT_NORMAL,
+                              bg="#3a3a3a", fg="white", padx=10, pady=6, cursor="hand2")
+    open_folder_txt.pack(side="left", padx=(2, 8))
+    
+    # Make button interactive
+    def open_folder_hover(e):
+        open_folder_frame.config(bg="#4a4a4a")
+        open_folder_txt.config(bg="#4a4a4a")
+        if folder_icon:
+            icon_lbl.config(bg="#4a4a4a")
+    
+    def open_folder_leave(e):
+        open_folder_frame.config(bg="#3a3a3a")
+        open_folder_txt.config(bg="#3a3a3a")
+        if folder_icon:
+            icon_lbl.config(bg="#3a3a3a")
+    
+    def open_folder_press(e):
+        open_folder_frame.config(bg="#2e2e2e")
+        open_folder_txt.config(bg="#2e2e2e")
+        if folder_icon:
+            icon_lbl.config(bg="#2e2e2e")
+    
+    def open_folder_release(e):
+        open_folder_frame.config(bg="#4a4a4a")
+        open_folder_txt.config(bg="#4a4a4a")
+        if folder_icon:
+            icon_lbl.config(bg="#4a4a4a")
+        os.startfile(str(EDITED_DIR))
+    
+    for w in (open_folder_frame, open_folder_txt):
+        if folder_icon:
+            icon_lbl.bind("<Enter>", open_folder_hover)
+            icon_lbl.bind("<Leave>", open_folder_leave)
+            icon_lbl.bind("<ButtonPress-1>", open_folder_press)
+            icon_lbl.bind("<ButtonRelease-1>", open_folder_release)
+        w.bind("<Enter>", open_folder_hover)
+        w.bind("<Leave>", open_folder_leave)
+        w.bind("<ButtonPress-1>", open_folder_press)
+        w.bind("<ButtonRelease-1>", open_folder_release)
+    
+    refresh_btn = tk.Button(nav_frame, text="Refresh", 
+                            command=lambda: refresh_thumbnails(),
+                            font=FONT_NORMAL, bg="#3a3a3a", fg="white",
+                            relief="ridge", bd=1, cursor="hand2")
+    refresh_btn.pack(side="left", padx=4, pady=4)
+    
+    # --- Limit selector frame ---
+    limit_frame = tk.Frame(explorer_window, bg="#1a1a1a")
+    limit_frame.pack(fill="x", padx=8, pady=4)
+    
+    limit_label = tk.Label(limit_frame, text="Show latest:", 
+                           font=FONT_NORMAL, fg="#ffd900", bg="#1a1a1a")
+    limit_label.pack(side="left", padx=(0, 8))
+    
+    limit_var = tk.StringVar(value="10")
+    limit_dropdown = tk.OptionMenu(limit_frame, limit_var, "5", "10", "20", "50", "All",
+                                   command=lambda x: refresh_thumbnails())
+    limit_dropdown.config(font=FONT_NORMAL, bg="#3a3a3a", fg="white", 
+                         relief="ridge", bd=1, activebackground="#4a4a4a")
+    limit_dropdown["menu"].config(bg="#3a3a3a", fg="white", activebackground="#4a4a4a", 
+                                  activeforeground="white", font=FONT_NORMAL)
+    limit_dropdown.pack(side="left")
+    
+    # Selection counter
+    selection_label = tk.Label(limit_frame, text="", 
+                              font=FONT_NORMAL, fg="#888888", bg="#1a1a1a")
+    selection_label.pack(side="right", padx=8)
+    
+    # --- Scrollable thumbnail frame ---
+    list_frame = tk.Frame(explorer_window, bg="#1a1a1a")
+    list_frame.pack(fill="both", expand=True, padx=8, pady=8)
+    
+    scrollbar = tk.Scrollbar(list_frame, bg="#3a3a3a")
+    scrollbar.pack(side="right", fill="y")
+    
+    canvas = tk.Canvas(list_frame, bg="#1a1a1a", highlightthickness=0, 
+                       yscrollcommand=scrollbar.set)
+    canvas.pack(side="left", fill="both", expand=True)
+    scrollbar.config(command=canvas.yview)
+    
+    # Frame inside canvas to hold thumbnails
+    thumb_container = tk.Frame(canvas, bg="#1a1a1a")
+    canvas_window = canvas.create_window(0, 0, window=thumb_container, anchor="nw", width=460)
+    
+    # Make canvas resizable
+    def on_canvas_configure(e):
+        canvas.itemconfig(canvas_window, width=e.width)
+    
+    canvas.bind("<Configure>", on_canvas_configure)
+    
+    # Mousewheel scrolling - properly bind to handle scrolling from any child widget
+    def on_mousewheel(e):
+        canvas.yview_scroll(int(-1*(e.delta/120)), "units")
+    
+    def bind_mousewheel_recursive(widget):
+        """Recursively bind mousewheel events to widget and all children."""
+        widget.bind("<MouseWheel>", on_mousewheel)
+        for child in widget.winfo_children():
+            bind_mousewheel_recursive(child)
+    
+    # We'll do this after creating thumbnails to ensure all widgets exist
+    def setup_mousewheel():
+        """Setup mousewheel binding after widgets are created."""
+        bind_mousewheel_recursive(explorer_window)
+    
+    # Store image file paths and selected states
+    image_file_paths = []
+    selected_indices = set()
+    
+    def update_selection_label():
+        """Update the selection counter label."""
+        if selected_indices:
+            selection_label.config(text=f"Selected: {len(selected_indices)}", fg="#ffd900")
+        else:
+            selection_label.config(text="", fg="#888888")
+    
+    def create_thumbnail(parent, img_path, idx):
+        """Create a thumbnail widget for an image with lazy loading and selection."""
+        thumb_frame = tk.Frame(parent, bg="#2b2b2b", relief="flat", bd=1, 
+                               highlightbackground="#3a3a3a", highlightthickness=1,
+                               cursor="hand2")
+        thumb_frame.pack(fill="x", padx=4, pady=4)
+        
+        # Store frame reference for selection highlighting
+        thumb_frame.idx = idx
+        
+        # Content frame
+        content_frame = tk.Frame(thumb_frame, bg="#2b2b2b")
+        content_frame.pack(fill="both", expand=True, padx=6, pady=6)
+        
+        # Image placeholder
+        img_label = tk.Label(content_frame, bg="#1a1a1a", width=12, height=4, 
+                            relief="sunken", bd=1)
+        img_label.pack(side="left", padx=(0, 10))
+        
+        # File info
+        info_frame = tk.Frame(content_frame, bg="#2b2b2b")
+        info_frame.pack(side="left", fill="both", expand=True)
+        
+        filename = tk.Label(info_frame, text=img_path.name, 
+                           font=FONT_NORMAL, fg="#ffd900", bg="#2b2b2b", 
+                           wraplength=300, justify="left")
+        filename.pack(anchor="w", pady=(2, 4))
+        
+        # File size and date
+        file_size = img_path.stat().st_size / (1024 * 1024)
+        mod_time = img_path.stat().st_mtime
+        date_str = datetime.fromtimestamp(mod_time).strftime("%Y-%m-%d %H:%M")
+        
+        details = tk.Label(info_frame, text=f"{file_size:.1f} MB ? {date_str}", 
+                          font=FONT_SMALL, fg="#888888", bg="#2b2b2b")
+        details.pack(anchor="w")
+        
+        # Lazy load the thumbnail image with faster resampling
+        def load_thumbnail():
+            try:
+                img = Image.open(img_path)
+                # Use BILINEAR instead of LANCZOS for faster loading (~2-3x faster)
+                img.thumbnail((96, 96), Image.Resampling.BILINEAR)
+                photo = ImageTk.PhotoImage(img)
+                
+                # Update UI from main thread
+                def update_ui():
+                    img_label.config(image=photo, relief="flat", bd=0, width=96, height=96)
+                    img_label.image = photo  # Keep reference
+                
+                explorer_window.after(0, update_ui)
+            except Exception as e:
+                def show_error():
+                    img_label.config(text="?", fg="#ff6b6b", font=("Arial", 24))
+                explorer_window.after(0, show_error)
+        
+        # Load thumbnails in background threads for parallelism
+        thumb_thread = threading.Thread(target=load_thumbnail, daemon=True)
+        thumb_thread.start()
+        
+        # Selection state
+        is_selected = [False]
+        
+        # Click handler for selection
+        def on_click(e):
+            is_selected[0] = not is_selected[0]
+            if is_selected[0]:
+                selected_indices.add(idx)
+                thumb_frame.config(bg="#4a7c4e", highlightbackground="#5a9c5e")
+                content_frame.config(bg="#4a7c4e")
+                info_frame.config(bg="#4a7c4e")
+                filename.config(bg="#4a7c4e", fg="#ffd900")
+                details.config(bg="#4a7c4e")
+            else:
+                selected_indices.discard(idx)
+                thumb_frame.config(bg="#2b2b2b", highlightbackground="#3a3a3a")
+                content_frame.config(bg="#2b2b2b")
+                info_frame.config(bg="#2b2b2b")
+                filename.config(bg="#2b2b2b", fg="#ffd900")
+                details.config(bg="#2b2b2b", fg="#888888")
+            
+            update_selection_label()
+        
+        # Hover effect
+        def on_enter(e):
+            if not is_selected[0]:
+                thumb_frame.config(bg="#3a3a3a")
+                content_frame.config(bg="#3a3a3a")
+                info_frame.config(bg="#3a3a3a")
+        
+        def on_leave(e):
+            if not is_selected[0]:
+                thumb_frame.config(bg="#2b2b2b")
+                content_frame.config(bg="#2b2b2b")
+                info_frame.config(bg="#2b2b2b")
+        
+        for widget in (thumb_frame, content_frame, info_frame, img_label, filename, details):
+            widget.bind("<Enter>", on_enter)
+            widget.bind("<Leave>", on_leave)
+            widget.bind("<Button-1>", on_click)
+    
+    def refresh_thumbnails(force_refresh=False):
+        """Refresh the thumbnail grid with lazy loading.
+        Only rebuilds if force_refresh=True or if the displayed limit increased."""
+        nonlocal image_file_paths
+        
+        try:
+            # Get all image files
+            all_images = [f for f in EDITED_DIR.glob("*") if f.suffix.lower() in [".jpg", ".jpeg", ".png", ".bmp"]]
+            
+            # Sort by the numeric part in the filename (DSC_####) in descending order
+            def extract_number(filepath):
+                """Extract the numeric part from filenames like DSC_1234.jpg"""
+                import re
+                match = re.search(r'(\d+)', filepath.stem)
+                return int(match.group(1)) if match else 0
+            
+            all_images = sorted(all_images, key=extract_number, reverse=True)
+            
+            # Apply limit
+            limit = limit_var.get()
+            if limit == "All":
+                new_image_paths = all_images
+            else:
+                new_image_paths = all_images[:int(limit)]
+            
+            # Only rebuild if force_refresh or if we're showing more images than before
+            if force_refresh or len(new_image_paths) > len(image_file_paths):
+                # Clear existing widgets and selection
+                for widget in thumb_container.winfo_children():
+                    widget.destroy()
+                selected_indices.clear()
+                update_selection_label()
+                
+                image_file_paths = new_image_paths
+                
+                # Create thumbnail for each image
+                for idx, img_path in enumerate(image_file_paths):
+                    create_thumbnail(thumb_container, img_path, idx)
+                
+                # Update scroll region
+                thumb_container.update_idletasks()
+                canvas.config(scrollregion=canvas.bbox("all"))
+                
+                # Setup mousewheel scrolling for new thumbnails
+                setup_mousewheel()
+            
+        except Exception as e:
+            error_label = tk.Label(thumb_container, text=f"Error loading images: {str(e)}", 
+                                   fg="#ff6b6b", bg="#1a1a1a", font=FONT_SMALL)
+            error_label.pack(pady=10)
+    
+    def process_selected_batch():
+        """Process all selected images in batch."""
+        if not selected_indices:
+            messagebox.showwarning("No Selection", "Please select images to process")
+            return
+        
+        # Get the selected file paths
+        selected_files = [str(image_file_paths[i]) for i in sorted(selected_indices)]
+        
+        # Create fake event with proper format for multiple files
+        # Format: {path1} {path2} {path3} for multiple files
+        class FakeEvent:
+            def __init__(self, filepaths):
+                if len(filepaths) == 1:
+                    self.data = filepaths[0]
+                else:
+                    self.data = " ".join([f"{{{fp}}}" for fp in filepaths])
+        
+        fake_event = FakeEvent(selected_files)
+        drop_files(fake_event)
+        
+        # Update status and clear selection (no refresh needed - files are already processed)
+        status_label.config(text=f"Processed {len(selected_files)} image(s)")
+        selected_indices.clear()
+        update_selection_label()
+    
+    # --- Batch processing buttons ---
+    button_frame = tk.Frame(explorer_window, bg="#1a1a1a")
+    button_frame.pack(fill="x", padx=8, pady=4)
+    
+    clear_btn = tk.Button(button_frame, text="Clear", 
+                         command=lambda: (selected_indices.clear(), update_selection_label()),
+                         font=FONT_NORMAL, bg="#3a3a3a", fg="white",
+                         relief="ridge", bd=1, cursor="hand2")
+    clear_btn.pack(side="left", padx=4)
+    
+    process_batch_btn = tk.Button(button_frame, text="Process Selected", 
+                                 command=process_selected_batch,
+                                 font=FONT_NORMAL, bg="#3a3a3a", fg="#ffd900",
+                                 relief="ridge", bd=1, cursor="hand2", 
+                                 activeforeground="#ffd900", activebackground="#3a3a3a")
+    process_batch_btn.pack(side="left", padx=4)
+    
+
+    # Populate initial thumbnails
+    refresh_thumbnails()
+    
+    # Handle window close
+    def on_closing():
+        global explorer_window
+        try:
+            canvas.unbind("<MouseWheel>")
+        except:
+            pass
+        explorer_window = None
+        explorer_window_ref.destroy()
+    
+    explorer_window_ref = explorer_window
+    explorer_window.protocol("WM_DELETE_WINDOW", on_closing)
+
+explorer_icon = load_icon("folder.png", size=(20, 20))
+btn_explorer = modern_button(button_row, "Open Explorer", open_explorer_popup, icon=explorer_icon)
+btn_explorer.grid(row=0, column=2, padx=8)
 
 # --- Declare toggle frames early for update_mode_ui ---
 toggles_frame = tk.Frame(root)
@@ -979,5 +1563,15 @@ mode_var.trace_add("write", update_mode_visibility)
 # --- Status ---
 status_label = tk.Label(root, text="Waiting for files...", font=FONT_LARGE)
 status_label.pack(pady=10)
+
+# Load settings at startup
+load_settings()
+
+# Save settings on exit
+def on_exit():
+    save_settings()
+    root.destroy()
+
+root.protocol("WM_DELETE_WINDOW", on_exit)
 
 root.mainloop()

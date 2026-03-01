@@ -1,0 +1,15 @@
+{
+  "selected_details": {
+    "ISO": true,
+    "Shutter Speed": true,
+    "F-stop": true,
+    "Focal Length": true,
+    "Date": true,
+    "Time": false,
+    "Camera Model": false,
+    "Show Divider": true
+  },
+  "show_preview": true,
+  "font_size_bottom": 2.0,
+  "font_size_left": 2.0
+}
