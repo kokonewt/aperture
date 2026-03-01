@@ -461,26 +461,48 @@ def process_images(filepaths):
         
         if include_details:
             print(f"DEBUG: Processing details for {file.name}")
-            all_details = get_photo_details(file)
             
-            # Build details_text based on selected options
-            details_parts = []
-            for detail_name in ["ISO", "Shutter Speed", "F-stop", "Focal Length", "Date", "Time", "Camera Model"]:
-                if selected_details[detail_name].get():
-                    value = all_details[detail_name]
-                    # Only ISO gets a label; others show just the value
-                    if detail_name == "ISO":
-                        details_parts.append(f"ISO: {value}")
-                    else:
-                        details_parts.append(value)
+            # Check if custom title is provided
+            custom_title = custom_title_var.get().strip()
             
-            # Use divider if enabled
-            divider = "  |  " if selected_details["Show Divider"].get() else "   "
-            details_text = divider.join(details_parts) if details_parts else ""
-            print(f"DEBUG: Details text: {details_text}")
+            # Determine padding dimensions
+            h_padding = new_w - w  # Horizontal padding (left + right)
+            v_padding = new_h - h  # Vertical padding (top + bottom)
             
-            # Add text to image
-            draw = ImageDraw.Draw(new_img)
+            # Check if there's bottom padding (more vertical padding than horizontal)
+            has_bottom_padding = v_padding > h_padding
+            
+            print(f"DEBUG: Padding - horizontal: {h_padding}, vertical: {v_padding}, has_bottom_padding: {has_bottom_padding}")
+            
+            # Determine what text to display
+            if has_bottom_padding and custom_title:
+                # Has bottom padding AND custom title: use title instead of details
+                details_text = custom_title
+                print(f"DEBUG: Using custom title: {details_text}")
+            else:
+                # Either no bottom padding OR no custom title: use normal details
+                all_details = get_photo_details(file)
+                
+                # Build details_text based on selected options
+                details_parts = []
+                for detail_name in ["ISO", "Shutter Speed", "F-stop", "Focal Length", "Date", "Time", "Camera Model"]:
+                    if selected_details[detail_name].get():
+                        value = all_details[detail_name]
+                        # Only ISO gets a label; others show just the value
+                        if detail_name == "ISO":
+                            details_parts.append(f"ISO: {value}")
+                        else:
+                            details_parts.append(value)
+                
+                # Use divider if enabled
+                divider = "  |  " if selected_details["Show Divider"].get() else "   "
+                details_text = divider.join(details_parts) if details_parts else ""
+                print(f"DEBUG: Details text: {details_text}")
+            
+            # Only add text if there's actually something to add
+            if details_text:
+                # Add text to image
+                draw = ImageDraw.Draw(new_img)
             font = None
             try:
                 # Try to use selected detail font
@@ -493,24 +515,19 @@ def process_images(filepaths):
                 print(f"DEBUG: Falling back to default font")
                 font = ImageFont.load_default()
             
-            # Determine padding dimensions
-            h_padding = new_w - w  # Horizontal padding (left + right)
-            v_padding = new_h - h  # Vertical padding (top + bottom)
-            
             print(f"DEBUG: Image dimensions - original: {w}x{h}, new: {new_w}x{new_h}")
-            print(f"DEBUG: Padding - horizontal: {h_padding}, vertical: {v_padding}")
             
             # Calculate font size based on settings (percentage of FINAL image dimension with white bars)
-            if use_wide:
-                # Wide mode: text on bottom, use percentage of FINAL image height (includes white bars)
+            if has_bottom_padding:
+                # Bottom padding: text on bottom, use percentage of FINAL image height (includes white bars)
                 percentage = font_size_bottom.get() / 100.0
                 font_size = max(10, int(new_h * percentage))
-                print(f"DEBUG: Wide mode - using {font_size_bottom.get():.1f}% of final height ({new_h}px) = {font_size}px")
+                print(f"DEBUG: Bottom padding mode - using {font_size_bottom.get():.1f}% of final height ({new_h}px) = {font_size}px")
             else:
-                # 4:5 mode: text on side, use percentage of FINAL image width (includes white bars)
+                # Side padding: text on side, use percentage of FINAL image width (includes white bars)
                 percentage = font_size_left.get() / 100.0
                 font_size = max(10, int(new_w * percentage))
-                print(f"DEBUG: 4:5 mode - using {font_size_left.get():.1f}% of final width ({new_w}px) = {font_size}px")
+                print(f"DEBUG: Side padding mode - using {font_size_left.get():.1f}% of final width ({new_w}px) = {font_size}px")
             
             # Reload font with calculated size
             try:
@@ -587,12 +604,22 @@ def process_images(filepaths):
                 print(f"DEBUG: Pasting rotated text at ({left_x}, {left_y}) size {text_img_rotated.size} after {attempt} attempts")
                 new_img.paste(text_img_rotated, (left_x, left_y), text_img_rotated)
             else:
-                # Vertical padding is larger or equal: place text at top-right of bottom padding
-                print(f"DEBUG: More vertical padding - placing text at top-right of bottom padding")
-                margin = 25
-                x = new_w - text_width - margin
-                y = h + bottom_padding + margin  # Top of bottom padding area with margin
-                print(f"DEBUG: Drawing text at ({x}, {y})")
+                # Vertical padding is larger: place text in top-right of the bottom padding
+                print(f"DEBUG: More vertical padding - placing text in top-right of bottom padding")
+                
+                # The original image occupies pixels from offset_y to (offset_y + h)
+                # Bottom padding goes from (h + offset_y) to new_h
+                offset_y = (new_h - h) // 2  # Top padding
+                bottom_padding_top = h + offset_y  # Where bottom padding starts
+                
+                print(f"DEBUG: offset_y={offset_y}, h={h}, bottom_padding_top={bottom_padding_top}")
+                
+                # Place text in top-right of bottom padding with small margin
+                margin = 15
+                x = new_w - text_width - margin  # Right side with margin
+                y = bottom_padding_top + margin  # Top of padding with margin
+                
+                print(f"DEBUG: Drawing text at ({x}, {y}) - top-right of bottom padding")
                 draw.text((x, y), details_text, fill="black", font=font)
 
         out_path = OUTPUT_DIR / file.name
@@ -737,12 +764,139 @@ def move_nefs():
     messagebox.showinfo("Move NEFs", f"Moved {moved} NEF files to {NEF_DIR}")
     status_label.config(text=f"Moved {moved} NEF files")
 
+# --- Transfer from SD Card ---
+def transfer_from_sd():
+    """Transfer new JPGs and matching NEFs from SD card, based on newest local JPG."""
+    status_label.config(text="Analyzing local files...")
+    root.update_idletasks()
+    
+    SD_CARD_PATH = Path("F:/DCIM/100NZ502")
+    DEST_DIR = WORK_DIR
+    NEFS_DEST_DIR = WORK_DIR / "NEFs"
+    
+    # Ensure NEFs directory exists
+    NEFS_DEST_DIR.mkdir(exist_ok=True)
+    
+    # Check if SD card path exists
+    if not SD_CARD_PATH.exists():
+        messagebox.showerror("Error", f"SD card path not found: {SD_CARD_PATH}\n\nPlease ensure your SD card is connected and the path is correct.")
+        status_label.config(text="SD card not found")
+        return
+    
+    try:
+        # Get all JPGs in local directory
+        local_jpgs = list(DEST_DIR.glob("*.jpg")) + list(DEST_DIR.glob("*.JPG")) + \
+                     list(DEST_DIR.glob("*.jpeg")) + list(DEST_DIR.glob("*.JPEG"))
+        
+        # If no local JPGs exist, start from scratch
+        if not local_jpgs:
+            newest_local_jpg_name = None
+            status_label.config(text="No local JPGs found - transferring all from SD card...")
+        else:
+            # Sort by filename to find the newest one
+            local_jpgs.sort(key=lambda x: x.name, reverse=True)
+            newest_local_jpg = local_jpgs[0]
+            newest_local_jpg_name = newest_local_jpg.name
+            status_label.config(text=f"Found newest local JPG: {newest_local_jpg_name}")
+            root.update_idletasks()
+        
+        # Get all JPGs and NEFs from SD card
+        sd_jpgs = list(SD_CARD_PATH.glob("*.jpg")) + list(SD_CARD_PATH.glob("*.JPG")) + \
+                  list(SD_CARD_PATH.glob("*.jpeg")) + list(SD_CARD_PATH.glob("*.JPEG"))
+        sd_nefs = list(SD_CARD_PATH.glob("*.nef"))
+        
+        # Filter JPGs to transfer (only those after the newest local JPG)
+        jpgs_to_transfer = []
+        if newest_local_jpg_name is None:
+            # No local JPGs, transfer all from SD card
+            jpgs_to_transfer = sd_jpgs
+        else:
+            # Only transfer JPGs with filenames greater than newest local JPG
+            for jpg in sd_jpgs:
+                if jpg.name > newest_local_jpg_name:
+                    jpgs_to_transfer.append(jpg)
+        
+        # Sort for consistent order
+        jpgs_to_transfer.sort(key=lambda x: x.name)
+        
+        if not jpgs_to_transfer:
+            messagebox.showinfo("No New Files", f"No JPGs newer than {newest_local_jpg_name} found on SD card.\n\nAll files up to date!")
+            status_label.config(text="All files up to date")
+            return
+        
+        # Get the stems (filenames without extension) of JPGs to transfer
+        jpg_stems_to_transfer = {jpg.stem for jpg in jpgs_to_transfer}
+        
+        # Find matching NEFs
+        nefs_to_transfer = [nef for nef in sd_nefs if nef.stem in jpg_stems_to_transfer]
+        
+        # Show transfer summary
+        messagebox.showinfo(
+            "Transfer Summary",
+            f"Ready to transfer:\n\n"
+            f"New JPGs: {len(jpgs_to_transfer)}\n"
+            f"Matching NEFs: {len(nefs_to_transfer)}\n\n"
+            f"From: {newest_local_jpg_name or 'start'}\n"
+            f"To: {jpgs_to_transfer[-1].name if jpgs_to_transfer else 'N/A'}"
+        )
+        
+        # Proceed with transfer
+        jpg_count = 0
+        nef_count = 0
+        failed_count = 0
+        
+        # Transfer JPG files
+        status_label.config(text="Transferring JPGs...")
+        root.update_idletasks()
+        
+        for i, jpg_file in enumerate(jpgs_to_transfer, 1):
+            try:
+                dest_path = DEST_DIR / jpg_file.name
+                shutil.copy2(str(jpg_file), dest_path)
+                jpg_count += 1
+                status_label.config(text=f"Transferring JPGs: {i}/{len(jpgs_to_transfer)}...")
+                root.update_idletasks()
+            except Exception as e:
+                print(f"Error copying {jpg_file.name}: {e}")
+                failed_count += 1
+        
+        # Transfer matching NEF files to NEFs subdirectory
+        status_label.config(text=f"Transferred {jpg_count} JPGs - transferring NEFs...")
+        root.update_idletasks()
+        
+        for i, nef_file in enumerate(nefs_to_transfer, 1):
+            try:
+                dest_path = NEFS_DEST_DIR / nef_file.name
+                shutil.copy2(str(nef_file), dest_path)
+                nef_count += 1
+                status_label.config(text=f"Transferring NEFs: {i}/{len(nefs_to_transfer)}...")
+                root.update_idletasks()
+            except Exception as e:
+                print(f"Error copying {nef_file.name}: {e}")
+                failed_count += 1
+        
+        # Show completion message
+        summary = f"Transfer Complete!\n\n"
+        summary += f"JPGs transferred: {jpg_count}\n"
+        summary += f"NEFs transferred: {nef_count}\n"
+        if failed_count > 0:
+            summary += f"Failed: {failed_count}\n"
+        summary += f"\nFirst file: {jpgs_to_transfer[0].name}\n"
+        summary += f"Last file: {jpgs_to_transfer[-1].name}"
+        
+        messagebox.showinfo("Transfer Complete", summary)
+        status_label.config(text=f"Transferred {jpg_count} JPGs and {nef_count} NEFs")
+    
+    except Exception as e:
+        messagebox.showerror("Transfer Error", f"An error occurred during transfer:\n\n{str(e)}")
+        status_label.config(text="Transfer failed")
+
 # -------------------------
 # Window Setup
 # -------------------------
 root = TkinterDnD.Tk()
 root.title("Aperture")
-root.geometry("800x620")
+root.geometry("800x720")
 root.minsize(750, 580)
 
 # Center the window on the screen
@@ -750,10 +904,10 @@ root.update_idletasks()
 screen_width = root.winfo_screenwidth()
 screen_height = root.winfo_screenheight()
 window_width = 800
-window_height = 620
+window_height = 720
 x = (screen_width - window_width) // 2
 y = (screen_height - window_height) // 2
-root.geometry(f"800x620+{x}+{y}")
+root.geometry(f"800x720+{x}+{y}")
 
 # Load available fonts early
 load_available_fonts()
@@ -808,8 +962,10 @@ show_preview = tk.BooleanVar(value=False)
 font_size_bottom = tk.DoubleVar(value=3.0)   # For bottom text (percentage of final image height with bars)
 font_size_left = tk.DoubleVar(value=3.0)     # For left text (percentage of final image width with bars)
 
-# Settings persistence
-SETTINGS_FILE = Path(resource_path("settings.json"))
+# Settings persistence - save in user's home directory (writable location, no extra deps needed)
+SETTINGS_DIR = Path.home() / "AppData" / "Local" / "Aperture" if sys.platform == "win32" else Path.home() / ".config" / "Aperture"
+SETTINGS_DIR.mkdir(parents=True, exist_ok=True)
+SETTINGS_FILE = SETTINGS_DIR / "settings.json"
 
 def load_settings():
     """Load settings from JSON file."""
@@ -915,15 +1071,17 @@ def open_settings_popup():
     bottom_label_frame.pack(fill="x", padx=20, pady=5)
     
     tk.Label(bottom_label_frame, text="Bottom Text %:", font=FONT_NORMAL, bg="#2b2b2b", fg="#e6e6e6").pack(side="left")
-    bottom_value_label = tk.Label(bottom_label_frame, text=f"{font_size_bottom.get():.1f}%", font=FONT_NORMAL, bg="#2b2b2b", fg="#ffd900")
+    bottom_value_label = tk.Label(bottom_label_frame, text=f"{font_size_bottom.get():.1f}%", font=FONT_NORMAL, bg="#2b2b2b", fg="#ffd900", width=6)
     bottom_value_label.pack(side="right")
     
-    def update_bottom_label(val):
-        bottom_value_label.config(text=f"{float(val):.1f}%")
+    def update_bottom_label(*args):
+        bottom_value_label.config(text=f"{font_size_bottom.get():.1f}%")
+    
+    font_size_bottom.trace_add("write", update_bottom_label)
     
     bottom_slider = tk.Scale(scrollable_frame, from_=1, to=5, orient="horizontal", variable=font_size_bottom,
                             bg="#3a3a3a", fg="#ffd900", troughcolor="#1a1a1a", highlightthickness=0,
-                            resolution=0.1, command=update_bottom_label)
+                            resolution=0.1, showvalue=0)
     bottom_slider.pack(fill="x", padx=20, pady=5)
     
     # Left text font size slider
@@ -931,15 +1089,17 @@ def open_settings_popup():
     left_label_frame.pack(fill="x", padx=20, pady=5)
     
     tk.Label(left_label_frame, text="Left Text %:", font=FONT_NORMAL, bg="#2b2b2b", fg="#e6e6e6").pack(side="left")
-    left_value_label = tk.Label(left_label_frame, text=f"{font_size_left.get():.1f}%", font=FONT_NORMAL, bg="#2b2b2b", fg="#ffd900")
+    left_value_label = tk.Label(left_label_frame, text=f"{font_size_left.get():.1f}%", font=FONT_NORMAL, bg="#2b2b2b", fg="#ffd900", width=6)
     left_value_label.pack(side="right")
     
-    def update_left_label(val):
-        left_value_label.config(text=f"{float(val):.1f}%")
+    def update_left_label(*args):
+        left_value_label.config(text=f"{font_size_left.get():.1f}%")
+    
+    font_size_left.trace_add("write", update_left_label)
     
     left_slider = tk.Scale(scrollable_frame, from_=1, to=5, orient="horizontal", variable=font_size_left,
                           bg="#3a3a3a", fg="#ffd900", troughcolor="#1a1a1a", highlightthickness=0,
-                          resolution=0.1, command=update_left_label)
+                          resolution=0.1, showvalue=0)
     left_slider.pack(fill="x", padx=20, pady=5)
 
     tk.Button(popup, text="Save", command=lambda: (save_settings(), popup.destroy()), font=FONT_NORMAL, bg="#444444", fg="#e6e6e6", 
@@ -957,6 +1117,7 @@ def open_settings_popup():
 drop_frame, drop_label, drop_inner = create_drop_zone(root, "Drag & Drop JPG Files Here", icon=tray_icon)
 drop_frame.drop_target_register(DND_FILES)
 drop_frame.dnd_bind("<<Drop>>", drop_files)
+
 
 def update_mode_ui(*a):
     """Update UI colors and labels based on mode."""
@@ -997,15 +1158,34 @@ def update_mode_ui(*a):
 
 mode_var.trace_add("write", update_mode_ui)
 
+# --- Custom Title Input ---
+title_input_frame = tk.Frame(root, bg="#1a1a1a")
+title_input_frame.pack(pady=8, padx=20, fill="x")
+
+title_label_text = tk.Label(title_input_frame, text="Custom Title:", font=FONT_NORMAL, bg="#1a1a1a", fg="#ffd900")
+title_label_text.pack(side="left", padx=(0, 8))
+
+custom_title_var = tk.StringVar(value="")
+title_entry = tk.Entry(title_input_frame, textvariable=custom_title_var, font=FONT_NORMAL, 
+                       bg="#2b2b2b", fg="#e6e6e6", insertbackground="#ffd900", relief="flat", bd=1)
+title_entry.pack(side="left", fill="x", expand=True)
+
+clear_title_btn = tk.Button(title_input_frame, text="Clear", command=lambda: custom_title_var.set(""),
+                            font=FONT_SMALL, bg="#3a3a3a", fg="#888888", relief="ridge", bd=1, cursor="hand2")
+clear_title_btn.pack(side="left", padx=(8, 0))
+
 # --- Buttons ---
 button_row = tk.Frame(root)
 button_row.pack(pady=10)
 
+btn_transfer = modern_button(button_row, "Transfer", transfer_from_sd, icon=move_icon)
+btn_transfer.grid(row=0, column=0, padx=8)
+
 btn_match = modern_button(button_row, "Match NEFs", match_nefs, icon=match_icon)
-btn_match.grid(row=0, column=0, padx=8)
+btn_match.grid(row=0, column=1, padx=8)
 
 btn_move = modern_button(button_row, "Move NEFs", move_nefs, icon=move_icon)
-btn_move.grid(row=0, column=1, padx=8)
+btn_move.grid(row=0, column=2, padx=8)
 
 # --- Explorer Popup Window ---
 explorer_window = None
@@ -1352,7 +1532,6 @@ def open_explorer_popup():
         
         # Update status and clear selection (no refresh needed - files are already processed)
         status_label.config(text=f"Processed {len(selected_files)} image(s)")
-        selected_indices.clear()
         update_selection_label()
     
     # --- Batch processing buttons ---
@@ -1486,52 +1665,216 @@ display_to_full = {display: full for display, full in zip(font_display_names, DE
 font_label = tk.Label(empty_row, text="", font=FONT_LARGE, fg="#888888")
 font_label.pack(side="left", padx=6)
 
-# Create a styled combobox using ttk if available, else use tk.OptionMenu
+# Create a styled font dropdown that shows each font in its own font
+class FontDropdown(tk.Frame):
+    """Custom dropdown showing fonts in their own fonts."""
+    def __init__(self, parent, font_list, font_display_names, selected_font, **kwargs):
+        super().__init__(parent, **kwargs)
+        
+        self.font_list = font_list
+        self.font_display_names = font_display_names
+        self.selected_font = selected_font
+        self.is_open = False
+        self.selected_index = 0
+        self.font_images = {}  # Store PhotoImage references
+        self.font_objects = {}  # Store actual font objects
+        
+        # Find initial index
+        display_value = self.selected_font.replace(".ttf", "")
+        try:
+            self.selected_index = self.font_display_names.index(display_value)
+        except ValueError:
+            self.selected_index = 0
+        
+        # Pre-load all fonts
+        self.load_all_fonts()
+        
+        # Create button to show selected font
+        self.button = tk.Button(self, text=font_display_names[self.selected_index], 
+                              bg="#3a3a3a", fg="#e6e6e6", relief="ridge", bd=1,
+                              command=self.toggle_dropdown, cursor="hand2", width=20)
+        self.button.pack(side="left", fill="both", expand=True)
+        
+        # Create dropdown window (hidden initially)
+        self.dropdown_window = None
+        self.canvas = None
+    
+    def load_all_fonts(self):
+        """Pre-load all fonts for faster rendering."""
+        for font_name, font_file in zip(self.font_display_names, self.font_list):
+            try:
+                font_path = resource_path(f"resources/fonts/{font_file}")
+                font_obj = ImageFont.truetype(font_path, 14)
+                self.font_objects[font_name] = font_obj
+            except Exception:
+                # Fallback to default font
+                self.font_objects[font_name] = ImageFont.load_default()
+    
+    def create_font_preview(self, font_name, size=14):
+        """Create a PIL image of the font name rendered in that font."""
+        try:
+            font = self.font_objects.get(font_name, ImageFont.load_default())
+        except Exception:
+            font = ImageFont.load_default()
+        
+        # Create image with text
+        img = Image.new("RGB", (300, 30), color=(43, 43, 43))  # Dark background (#2b2b2b)
+        draw = ImageDraw.Draw(img)
+        
+        # Draw the font name in its own font
+        draw.text((10, 6), font_name, fill=(230, 230, 230), font=font)  # Light gray text
+        
+        # Convert to PhotoImage
+        photo = ImageTk.PhotoImage(img)
+        # Keep a reference to prevent garbage collection
+        self.font_images[font_name] = photo
+        return photo
+    
+    def toggle_dropdown(self):
+        """Toggle the dropdown open/close."""
+        if self.is_open:
+            self.close_dropdown()
+        else:
+            self.open_dropdown()
+    
+    def open_dropdown(self):
+        """Open the dropdown menu."""
+        if self.dropdown_window:
+            return
+        
+        # Create popup window
+        self.dropdown_window = tk.Toplevel(self)
+        self.dropdown_window.wm_overrideredirect(True)
+        
+        # Position below button
+        button_x = self.button.winfo_rootx()
+        button_y = self.button.winfo_rooty()
+        button_height = self.button.winfo_height()
+        
+        self.dropdown_window.geometry(f"320x{min(330, len(self.font_list) * 30 + 20)}+{button_x}+{button_y + button_height}")
+        self.dropdown_window.configure(bg="#1a1a1a")
+        
+        # Create canvas with scrollbar
+        main_frame = tk.Frame(self.dropdown_window, bg="#1a1a1a")
+        main_frame.pack(fill="both", expand=True)
+        
+        canvas = tk.Canvas(main_frame, bg="#2b2b2b", highlightthickness=0, relief="solid", bd=1)
+        scrollbar = tk.Scrollbar(main_frame, orient="vertical", command=canvas.yview)
+        scrollable_frame = tk.Frame(canvas, bg="#2b2b2b")
+        
+        scrollable_frame.bind(
+            "<Configure>",
+            lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
+        )
+        
+        canvas.create_window((0, 0), window=scrollable_frame, anchor="nw")
+        canvas.configure(yscrollcommand=scrollbar.set)
+        
+        canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        
+        # Create button for each font
+        self.font_buttons = []
+        for i, (font_name, font_file) in enumerate(zip(self.font_display_names, self.font_list)):
+            try:
+                # Create preview image
+                preview_photo = self.create_font_preview(font_name)
+                
+                # Create button with image
+                def create_click_handler(index):
+                    def click_handler():
+                        self.selected_index = index
+                        selected_name = self.font_display_names[index]
+                        self.button.config(text=selected_name)
+                        font_var.set(selected_name)
+                        self.close_dropdown()
+                    return click_handler
+                
+                btn = tk.Button(scrollable_frame, image=preview_photo, bg="#2b2b2b", 
+                              relief="flat", bd=0, cursor="hand2", activebackground="#3a3a3a",
+                              command=create_click_handler(i))
+                btn.image = preview_photo  # Keep reference
+                btn.pack(fill="x", padx=5, pady=3)
+                
+                # Highlight the selected font
+                if i == self.selected_index:
+                    btn.config(bg="#3a3a3a", relief="sunken")
+                
+                self.font_buttons.append(btn)
+                
+            except Exception as e:
+                print(f"Error creating font preview for {font_name}: {e}")
+        
+        # Bind mousewheel for scrolling
+        def on_mousewheel(event):
+            canvas.yview_scroll(int(-1*(event.delta/120)), "units")
+        
+        canvas.bind_all("<MouseWheel>", on_mousewheel)
+        
+        # Bind window close
+        def on_close():
+            try:
+                canvas.unbind_all("<MouseWheel>")
+            except:
+                pass
+            self.close_dropdown()
+        
+        self.dropdown_window.bind("<FocusOut>", lambda e: self.close_dropdown())
+        
+        self.is_open = True
+        self.canvas = canvas
+    
+    def close_dropdown(self):
+        """Close the dropdown menu."""
+        if self.dropdown_window:
+            try:
+                self.dropdown_window.destroy()
+            except:
+                pass
+            self.dropdown_window = None
+            self.canvas = None
+        self.is_open = False
+    
+    def get(self):
+        """Get selected font name."""
+        return self.font_display_names[self.selected_index]
+    
+    def set_enabled(self, enabled):
+        """Enable or disable the dropdown."""
+        state = "normal" if enabled else "disabled"
+        self.button.config(state=state)
+
 font_combo = None
 font_menu = None
-try:
-    from tkinter import ttk
-    # Configure ttk.Combobox style for disabled appearance
-    style = ttk.Style()
-    style.configure("Disabled.TCombobox", 
-                   foreground="#888888",
-                   fieldbackground="#2b2b2b")
-    
-    display_value = selected_detail_font.replace(".ttf", "")
-    font_var = tk.StringVar(value=display_value)
-    font_combo = ttk.Combobox(empty_row, textvariable=font_var, values=font_display_names, 
-                               state="disabled", width=20, font=FONT_LARGE, style="Disabled.TCombobox")
-    font_combo.pack(side="left", padx=6)
-    font_combo.selection_clear()  # Remove blue selection highlight
-    
-    def on_font_change(*args):
-        global selected_detail_font
-        display_name = font_var.get()
-        selected_detail_font = display_to_full.get(display_name, selected_detail_font)
-        print(f"DEBUG: Selected font: {selected_detail_font}")
-    
-    font_var.trace_add("write", on_font_change)
-except ImportError:
-    # Fallback to tk.OptionMenu if ttk is not available
-    display_value = selected_detail_font.replace(".ttf", "")
-    font_var = tk.StringVar(value=display_value)
-    font_menu = tk.OptionMenu(empty_row, font_var, *font_display_names, 
-                               command=lambda x: globals().__setitem__('selected_detail_font', display_to_full.get(x, selected_detail_font)))
-    font_menu.config(font=FONT_LARGE, state="disabled")
-    font_menu.pack(side="left", padx=6)
+
+display_value = selected_detail_font.replace(".ttf", "")
+font_var = tk.StringVar(value=display_value)
+
+# Create custom font dropdown
+font_combo = FontDropdown(empty_row, DETAIL_FONTS, font_display_names, 
+                         selected_detail_font, bg="#1a1a1a")
+font_combo.pack(side="left", padx=6)
+
+def on_font_change(*args):
+    global selected_detail_font
+    display_name = font_var.get()
+    selected_detail_font = display_to_full.get(display_name, selected_detail_font)
+    print(f"DEBUG: Selected font: {selected_detail_font}")
+
+font_var.trace_add("write", on_font_change)
 
 # Update font selector state based on Details toggle
 def update_font_selector_state(*a):
     if details_var.get():
         font_label.config(fg="#ffd900")
         if font_combo:
-            font_combo.config(state="readonly", style="")  # Use default style when enabled
+            font_combo.set_enabled(True)
         if font_menu:
             font_menu.config(state="normal", fg="#e6e6e6")
     else:
         font_label.config(fg="#888888")
         if font_combo:
-            font_combo.config(state="disabled", style="Disabled.TCombobox")  # Use disabled style
+            font_combo.set_enabled(False)
         if font_menu:
             font_menu.config(state="disabled", fg="#888888")
 
@@ -1561,8 +1904,9 @@ def update_mode_visibility(*a):
 mode_var.trace_add("write", update_mode_visibility)
 
 # --- Status ---
-status_label = tk.Label(root, text="Waiting for files...", font=FONT_LARGE)
-status_label.pack(pady=10)
+status_label = tk.Label(root, text="Waiting for files...", font=FONT_LARGE, 
+                       wraplength=500, justify="center", fg="#e6e6e6")
+status_label.pack(pady=10, padx=20, fill="x")
 
 # Load settings at startup
 load_settings()
