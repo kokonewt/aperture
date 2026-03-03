@@ -1,6 +1,6 @@
 import tkinter as tk
 from tkinterdnd2 import DND_FILES, TkinterDnD
-from tkinter import messagebox
+from tkinter import messagebox, filedialog
 from tkinter import font as tk_font
 from PIL import Image, ImageTk, ImageFont, ImageDraw
 from pathlib import Path
@@ -407,12 +407,43 @@ class ToggleSwitch(tk.Canvas):
         self.tk_icon = ImageTk.PhotoImage(rotated)
         self.itemconfig(self.knob, image=self.tk_icon)
 
-# --- Hardcoded working directories ---
-WORK_DIR = Path(r"C:\Users\Koshi\Pictures\Wireless Transmitter Utility\Z50_2 2024920\DCIM\100NZ502")
-NEF_DIR = WORK_DIR / "NEFs"
-OUTPUT_DIR = WORK_DIR.parent / "Edited" / "Bordered"   # <-- NEW location
-NEF_DIR.mkdir(exist_ok=True)
-OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+# --- Configurable project directories (derived from user-selected root) ---
+CAPTURE_SUBDIR = "100NZ502"
+EDITED_SUBDIR = "Edited"
+BORDERED_SUBDIR = "Bordered"
+
+APP_ROOT_DIR = None
+WORK_DIR = Path(".")
+NEF_DIR = Path(".")
+OUTPUT_DIR = Path(".")
+
+def apply_root_dir(root_dir_str):
+    """Apply root directory and derive working paths."""
+    global APP_ROOT_DIR, WORK_DIR, NEF_DIR, OUTPUT_DIR
+    root_text = (root_dir_str or "").strip()
+    if not root_text:
+        APP_ROOT_DIR = None
+        return False
+
+    APP_ROOT_DIR = Path(root_text)
+    WORK_DIR = APP_ROOT_DIR / CAPTURE_SUBDIR
+    NEF_DIR = WORK_DIR / "NEFs"
+    OUTPUT_DIR = APP_ROOT_DIR / EDITED_SUBDIR / BORDERED_SUBDIR
+
+    # Keep expected structure available for all features.
+    WORK_DIR.mkdir(parents=True, exist_ok=True)
+    NEF_DIR.mkdir(parents=True, exist_ok=True)
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    return True
+
+def get_edited_dir():
+    return APP_ROOT_DIR / EDITED_SUBDIR if APP_ROOT_DIR else None
+
+def require_root_dir():
+    if ensure_root_dir(prompt_if_missing=True):
+        return True
+    messagebox.showwarning("Root Folder Required", "Please select your DCIM root folder to continue.")
+    return False
 
 # --- EXIF data extraction ---
 def get_photo_details(filepath):
@@ -626,6 +657,8 @@ def show_preview_window(image, output_path, original_filename):
 
 # --- Image border processing ---
 def process_images(filepaths):
+    if not require_root_dir():
+        return
     status_label.config(text="Processing...")
     root.update_idletasks()
 
@@ -862,6 +895,8 @@ def drop_files(event):
 # --- Image stitching ---
 def process_stitch(filepaths):
     """Combine multiple images vertically with padding to achieve 4:5 ratio."""
+    if not require_root_dir():
+        return
     if len(filepaths) < 2:
         messagebox.showwarning("Stitch Error", "Please provide at least 2 images to stitch")
         status_label.config(text="Error: Need at least 2 images")
@@ -941,6 +976,8 @@ def process_stitch(filepaths):
 
 # --- Match NEFs ---
 def match_nefs():
+    if not require_root_dir():
+        return
     status_label.config(text="Matching NEFs...")
     root.update_idletasks()
 
@@ -961,6 +998,8 @@ def match_nefs():
 
 # --- Move NEFs ---
 def move_nefs():
+    if not require_root_dir():
+        return
     moved = 0
     for nef in WORK_DIR.glob("*.nef"):
         target = NEF_DIR / nef.name
@@ -973,6 +1012,8 @@ def move_nefs():
 # --- Transfer from SD Card ---
 def transfer_from_sd():
     """Transfer new JPGs and matching NEFs from SD card, based on newest local JPG."""
+    if not require_root_dir():
+        return
     status_label.config(text="Analyzing local files...")
     root.update_idletasks()
     
@@ -1137,7 +1178,7 @@ mode_var = tk.BooleanVar(value=False)
 main_layout = tk.Frame(root, bg="#1a1a1a")
 main_layout.pack(fill="both", expand=True)
 
-settings_host = tk.Frame(main_layout, bg="#2b2b2b", width=225)
+settings_host = tk.Frame(main_layout, bg="#2b2b2b", width=260)
 settings_host.pack(side="left", fill="y", padx=(20, 0))
 settings_host.pack_propagate(False)
 
@@ -1180,10 +1221,12 @@ detail_label_keys = {
 }
 
 language_refreshers = []
+path_refreshers = []
 
 # Misc settings
 show_preview = tk.BooleanVar(value=False)
 app_language = tk.StringVar(value="EN")
+root_dir_var = tk.StringVar(value="")
 
 # Font size percentages (percentage of image dimension)
 font_size_bottom = tk.DoubleVar(value=3.0)   # For bottom text (percentage of final image height with bars)
@@ -1213,6 +1256,10 @@ def load_settings():
             # Load language
             if "app_language" in settings and settings["app_language"] in ("EN", "JP"):
                 app_language.set(settings["app_language"])
+
+            # Load root directory
+            if "root_dir" in settings:
+                root_dir_var.set(settings["root_dir"])
             
             # Load font sizes
             if "font_size_bottom" in settings:
@@ -1229,6 +1276,7 @@ def save_settings():
             "selected_details": {key: var.get() for key, var in selected_details.items()},
             "show_preview": show_preview.get(),
             "app_language": app_language.get(),
+            "root_dir": root_dir_var.get(),
             "font_size_bottom": font_size_bottom.get(),
             "font_size_left": font_size_left.get()
         }
@@ -1237,6 +1285,37 @@ def save_settings():
             json.dump(settings, f, indent=2)
     except Exception as e:
         print(f"Error saving settings: {e}")
+
+def refresh_project_paths_ui():
+    for callback in path_refreshers:
+        try:
+            callback()
+        except Exception as e:
+            print(f"Path refresher error: {e}")
+
+def set_root_dir(new_root, persist=True):
+    root_text = (new_root or "").strip()
+    root_dir_var.set(root_text)
+    ok = apply_root_dir(root_text)
+    if ok:
+        refresh_project_paths_ui()
+    if persist:
+        save_settings()
+    return ok
+
+def prompt_for_root_dir():
+    selected = filedialog.askdirectory(title="Select DCIM root folder")
+    if not selected:
+        return False
+    return set_root_dir(selected)
+
+def ensure_root_dir(prompt_if_missing=True):
+    current = root_dir_var.get().strip()
+    if current and apply_root_dir(current):
+        return True
+    if not prompt_if_missing:
+        return False
+    return prompt_for_root_dir()
 
 def build_settings_panel(parent):
     """Build the settings panel directly in the main window."""
@@ -1276,6 +1355,35 @@ def build_settings_panel(parent):
         selectcolor="#444444", activebackground="#1a1a1a", activeforeground="#ffd900"
     )
     preview_checkbox.pack(anchor="w", padx=20, pady=5)
+
+    root_row = tk.Frame(scrollable_frame, bg="#1a1a1a")
+    root_row.pack(fill="x", padx=20, pady=6)
+
+    root_label = tk.Label(root_row, text="Root Directory:", font=FONT_NORMAL, bg="#1a1a1a", fg="#e6e6e6")
+    root_label.pack(anchor="w", pady=(0, 4))
+
+    root_controls = tk.Frame(root_row, bg="#1a1a1a")
+    root_controls.pack(fill="x")
+
+    root_entry = tk.Entry(
+        root_controls,
+        textvariable=root_dir_var,
+        font=FONT_SMALL,
+        bg="#2b2b2b",
+        fg="#e6e6e6",
+        insertbackground="#ffd900",
+        readonlybackground="#2b2b2b",
+        state="readonly",
+        relief="flat",
+        bd=1
+    )
+    root_entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
+
+    browse_root_btn = tk.Button(
+        root_controls, text="Browse", command=prompt_for_root_dir,
+        font=FONT_SMALL, bg="#3a3a3a", fg="#e6e6e6", relief="ridge", bd=1, cursor="hand2"
+    )
+    browse_root_btn.pack(side="right")
 
     language_row = tk.Frame(scrollable_frame, bg="#1a1a1a")
     language_row.pack(fill="x", padx=20, pady=6)
@@ -1429,15 +1537,12 @@ btn_match.grid(row=0, column=1, padx=8)
 def build_explorer_panel(parent):
     """Build the explorer panel directly in the main window."""
     parent.configure(bg="#1a1a1a")
-
-    # Edited folder path
-    EDITED_DIR = Path(r"C:\Users\Koshi\Pictures\Wireless Transmitter Utility\Z50_2 2024920\DCIM\Edited")
     
     # --- Path display ---
     path_frame = tk.Frame(parent, bg="#2b2b2b")
     path_frame.pack(fill="x", padx=8, pady=8)
     
-    path_label = tk.Label(path_frame, text=tr("explorer_title"), 
+    path_label = tk.Label(path_frame, text="", 
                           font=FONT_SMALL, fg="#ffd900", bg="#2b2b2b")
     path_label.pack(anchor="w")
     
@@ -1484,7 +1589,13 @@ def build_explorer_panel(parent):
         open_folder_txt.config(bg="#4a4a4a")
         if folder_icon:
             icon_lbl.config(bg="#4a4a4a")
-        os.startfile(str(EDITED_DIR))
+        edited_dir = get_edited_dir()
+        if not edited_dir:
+            if not require_root_dir():
+                return
+            edited_dir = get_edited_dir()
+        edited_dir.mkdir(parents=True, exist_ok=True)
+        os.startfile(str(edited_dir))
     
     for w in (open_folder_frame, open_folder_txt):
         if folder_icon:
@@ -1680,8 +1791,12 @@ def build_explorer_panel(parent):
         nonlocal image_file_paths
         
         try:
+            edited_dir = get_edited_dir()
+            if not edited_dir:
+                return
+            edited_dir.mkdir(parents=True, exist_ok=True)
             # Get all image files
-            all_images = [f for f in EDITED_DIR.glob("*") if f.suffix.lower() in [".jpg", ".jpeg", ".png", ".bmp"]]
+            all_images = [f for f in edited_dir.glob("*") if f.suffix.lower() in [".jpg", ".jpeg", ".png", ".bmp"]]
             
             # Sort by the numeric part in the filename (DSC_####) in descending order
             def extract_number(filepath):
@@ -1771,14 +1886,29 @@ def build_explorer_panel(parent):
     # Populate initial thumbnails
     refresh_thumbnails()
 
+    def refresh_explorer_paths():
+        edited_dir = get_edited_dir()
+        if edited_dir:
+            path_label.config(text=f"{tr('explorer_title')}: {edited_dir}")
+            refresh_thumbnails(force_refresh=True)
+        else:
+            path_label.config(text=f"{tr('explorer_title')}: (not set)")
+            for widget in thumb_container.winfo_children():
+                widget.destroy()
+            selected_indices.clear()
+            update_selection_label()
+
+    refresh_explorer_paths()
+    path_refreshers.append(refresh_explorer_paths)
+
     def refresh_explorer_texts():
-        path_label.config(text=tr("explorer_title"))
         open_folder_txt.config(text=tr("explorer_open_folder"))
         refresh_btn.config(text=tr("explorer_refresh"))
         limit_label.config(text=tr("explorer_show_latest"))
         clear_btn.config(text=tr("clear"))
         process_batch_btn.config(text=tr("explorer_process_selected"))
         update_selection_label()
+        refresh_explorer_paths()
 
     language_refreshers.append(refresh_explorer_texts)
     
@@ -2158,6 +2288,10 @@ app_language.trace_add("write", refresh_localized_ui)
 
 # Load settings at startup
 load_settings()
+if root_dir_var.get().strip():
+    apply_root_dir(root_dir_var.get().strip())
+else:
+    ensure_root_dir(prompt_if_missing=True)
 refresh_localized_ui()
 
 # Save settings on exit
