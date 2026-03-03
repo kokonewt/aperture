@@ -21,16 +21,54 @@ def resource_path(relative_path):
     base_path = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(base_path, relative_path)
 
+LANGUAGE_FILES = {"EN": "en.json", "JP": "jp.json"}
+FALLBACK_TRANSLATIONS = {}
+ACTIVE_TRANSLATIONS = {}
+
+def _load_translation_file(lang_code):
+    filename = LANGUAGE_FILES.get(lang_code, LANGUAGE_FILES["EN"])
+    path = Path(resource_path(f"locales/{filename}"))
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception as e:
+        print(f"Localization load error ({lang_code}): {e}")
+        return {}
+
+def refresh_translations():
+    global FALLBACK_TRANSLATIONS, ACTIVE_TRANSLATIONS
+    if not FALLBACK_TRANSLATIONS:
+        FALLBACK_TRANSLATIONS = _load_translation_file("EN")
+    lang_code = "EN"
+    try:
+        lang_code = app_language.get()
+    except Exception:
+        pass
+    ACTIVE_TRANSLATIONS = _load_translation_file(lang_code)
+
+def tr(key):
+    return ACTIVE_TRANSLATIONS.get(key, FALLBACK_TRANSLATIONS.get(key, key))
+
+refresh_translations()
+
 CUSTOM_FONT_NAME = "Righteous"  # Change this to your installed font name, or None for Arial
 
 # Font sizes
 FONT_SMALL = ("Arial", 10)
 FONT_NORMAL = ("Arial", 11)
 FONT_LARGE = ("Arial", 12)
+UI_EN_FONT_FAMILY = "Arial"
+UI_JP_FONT_FAMILY = None
 
 # Available detail fonts
 DETAIL_FONTS = []
 selected_detail_font = "RobotoCondensed.ttf"
+JP_DETAIL_FONT = "NotoSansJP.ttf"
+
+def get_effective_detail_font():
+    """Return the user-selected stamp font."""
+    return selected_detail_font
 
 def load_available_fonts():
     """Scan resources/fonts directory for .ttf files."""
@@ -41,15 +79,16 @@ def load_available_fonts():
     return DETAIL_FONTS
 
 def init_fonts():
-    global FONT_SMALL, FONT_NORMAL, FONT_LARGE
+    global FONT_SMALL, FONT_NORMAL, FONT_LARGE, UI_EN_FONT_FAMILY
     
     if CUSTOM_FONT_NAME:
         try:
             # Try to use the custom font
-            test_font = tk_font.Font(family=CUSTOM_FONT_NAME, size=11)
+            tk_font.Font(family=CUSTOM_FONT_NAME, size=11)
             FONT_SMALL = tk_font.Font(family=CUSTOM_FONT_NAME, size=10)
             FONT_NORMAL = tk_font.Font(family=CUSTOM_FONT_NAME, size=11)
             FONT_LARGE = tk_font.Font(family=CUSTOM_FONT_NAME, size=12)
+            UI_EN_FONT_FAMILY = CUSTOM_FONT_NAME
             print(f"? Loaded custom font: {CUSTOM_FONT_NAME}")
         except Exception as e:
             print(f"? Font '{CUSTOM_FONT_NAME}' not found or not installed: {e}")
@@ -58,9 +97,71 @@ def init_fonts():
             print(f"  2. Right-click it  'Install for all users'")
             print(f"  3. Set CUSTOM_FONT_NAME = '<FontName>' in this file")
             print(f"  Falling back to Arial...")
-            FONT_SMALL = ("Arial", 10)
-            FONT_NORMAL = ("Arial", 11)
-            FONT_LARGE = ("Arial", 12)
+            UI_EN_FONT_FAMILY = "Arial"
+            FONT_SMALL = tk_font.Font(family=UI_EN_FONT_FAMILY, size=10)
+            FONT_NORMAL = tk_font.Font(family=UI_EN_FONT_FAMILY, size=11)
+            FONT_LARGE = tk_font.Font(family=UI_EN_FONT_FAMILY, size=12)
+    else:
+        UI_EN_FONT_FAMILY = "Arial"
+        FONT_SMALL = tk_font.Font(family=UI_EN_FONT_FAMILY, size=10)
+        FONT_NORMAL = tk_font.Font(family=UI_EN_FONT_FAMILY, size=11)
+        FONT_LARGE = tk_font.Font(family=UI_EN_FONT_FAMILY, size=12)
+
+def resolve_jp_ui_font_family():
+    """Resolve the best Japanese UI font family, preferring NotoSansJP.ttf."""
+    global UI_JP_FONT_FAMILY
+    if UI_JP_FONT_FAMILY:
+        return UI_JP_FONT_FAMILY
+
+    preferred_name = "Noto Sans JP"
+    font_path = Path(resource_path(f"resources/fonts/{JP_DETAIL_FONT}"))
+    if font_path.exists():
+        try:
+            # Use PIL to read the embedded family name from the font file.
+            preferred_name = ImageFont.truetype(str(font_path), 12).getname()[0]
+        except Exception:
+            preferred_name = "Noto Sans JP"
+
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                FR_PRIVATE = 0x10
+                ctypes.windll.gdi32.AddFontResourceExW(str(font_path), FR_PRIVATE, 0)
+            except Exception as e:
+                print(f"DEBUG: Could not register JP font privately: {e}")
+
+    candidates = [
+        preferred_name,
+        "Noto Sans JP",
+        "Yu Gothic UI",
+        "Meiryo UI",
+        "Meiryo",
+        UI_EN_FONT_FAMILY,
+        "Arial"
+    ]
+
+    for family in candidates:
+        try:
+            tk_font.Font(family=family, size=11)
+            UI_JP_FONT_FAMILY = family
+            return UI_JP_FONT_FAMILY
+        except Exception:
+            continue
+
+    UI_JP_FONT_FAMILY = "Arial"
+    return UI_JP_FONT_FAMILY
+
+def apply_ui_font_for_language():
+    """Apply UI font family based on selected app language."""
+    if app_language.get() == "JP":
+        family = resolve_jp_ui_font_family()
+    else:
+        family = UI_EN_FONT_FAMILY
+
+    FONT_SMALL.configure(family=family, size=10)
+    FONT_NORMAL.configure(family=family, size=11)
+    FONT_LARGE.configure(family=family, size=12)
+    root.option_add("*Font", (family, 11))
 
 # -------------------------
 # Helper: load_icon()
@@ -118,6 +219,7 @@ def modern_button(parent, text, command, icon=None):
         w.bind("<ButtonPress-1>", press)
         w.bind("<ButtonRelease-1>", release)
 
+    btn_frame.txt_lbl = txt_lbl
     return btn_frame
 
 class ToggleSwitch(tk.Canvas):
@@ -461,6 +563,7 @@ def process_images(filepaths):
         
         if include_details:
             print(f"DEBUG: Processing details for {file.name}")
+            detail_font_file = get_effective_detail_font()
             
             # Check if custom title is provided
             custom_title = custom_title_var.get().strip()
@@ -506,7 +609,7 @@ def process_images(filepaths):
             font = None
             try:
                 # Try to use selected detail font
-                font_path = resource_path(f"resources/fonts/{selected_detail_font}")
+                font_path = resource_path(f"resources/fonts/{detail_font_file}")
                 print(f"DEBUG: Attempting to load font from: {font_path}")
                 font = ImageFont.truetype(font_path, 20)
                 print(f"DEBUG: Successfully loaded TrueType font")
@@ -531,7 +634,7 @@ def process_images(filepaths):
             
             # Reload font with calculated size
             try:
-                font_path = resource_path(f"resources/fonts/{selected_detail_font}")
+                font_path = resource_path(f"resources/fonts/{detail_font_file}")
                 font = ImageFont.truetype(font_path, font_size)
                 print(f"DEBUG: Reloaded font with size {font_size}")
             except Exception as e:
@@ -558,11 +661,12 @@ def process_images(filepaths):
                 max_height = new_h - 20
                 attempt = 0
                 max_attempts = 6
+                max_scale_horiz = int(new_w * 0.4)
                 cur_font_size = font_size
                 while True:
                     attempt += 1
                     try:
-                        tmp_font = ImageFont.truetype(resource_path(f"resources/fonts/{selected_detail_font}"), max(10, cur_font_size))
+                        tmp_font = ImageFont.truetype(resource_path(f"resources/fonts/{detail_font_file}"), max(10, cur_font_size))
                     except Exception:
                         tmp_font = ImageFont.load_default()
 
@@ -903,11 +1007,11 @@ root.minsize(750, 580)
 root.update_idletasks()
 screen_width = root.winfo_screenwidth()
 screen_height = root.winfo_screenheight()
-window_width = 800
-window_height = 720
+window_width = 1480
+window_height = 820
 x = (screen_width - window_width) // 2
 y = (screen_height - window_height) // 2
-root.geometry(f"800x720+{x}+{y}")
+root.geometry(f"{window_width}x{window_height}+{x}+{y}")
 
 # Load available fonts early
 load_available_fonts()
@@ -922,26 +1026,34 @@ move_icon = load_icon("move.png")
 
 if sv_ttk:
     sv_ttk.set_theme("dark")
-root.option_add("*Font", ("Arial", 11))
+root.option_add("*Font", (UI_EN_FONT_FAMILY, 11))
 
 # Mode variable (False = Ratio, True = Stitch)
 mode_var = tk.BooleanVar(value=False)
 
+# --- Main Layout (Settings | Center | Explorer) ---
+main_layout = tk.Frame(root, bg="#1a1a1a")
+main_layout.pack(fill="both", expand=True)
+
+settings_host = tk.Frame(main_layout, bg="#2b2b2b", width=225)
+settings_host.pack(side="left", fill="y", padx=(20, 0))
+settings_host.pack_propagate(False)
+
+center_frame = tk.Frame(main_layout, bg="#1a1a1a")
+center_frame.pack(side="left", fill="both", expand=True)
+
+explorer_host = tk.Frame(main_layout, bg="#1a1a1a", width=340)
+explorer_host.pack(side="right", fill="both")
+explorer_host.pack_propagate(False)
+
 # --- Title Frame ---
-title_frame = tk.Frame(root, bg="#1a1a1a", height=56)
+title_frame = tk.Frame(center_frame, bg="#1a1a1a", height=56)
 title_frame.pack(fill="x", padx=0, pady=0)
 title_frame.pack_propagate(False)
 
-title_label = tk.Label(title_frame, text="RATIO", font=("Arial", 16, "bold"), 
+title_label = tk.Label(title_frame, text=tr("title_ratio"), font=("Arial", 16, "bold"), 
                        bg="#1a1a1a", fg="#ffd900")
 title_label.pack(pady=20)
-
-# Add a cog icon button to the top-left corner of the title frame
-cog_icon = load_icon("cog.png", size=(24, 24))
-cog_button = tk.Button(title_frame, image=cog_icon, bg="#1a1a1a", activebackground="#1a1a1a", 
-                        borderwidth=0, highlightthickness=0, command=lambda: open_settings_popup())
-cog_button.image = cog_icon  # Keep a reference to avoid garbage collection
-cog_button.place(x=16, y=16)
 
 # Define the settings popup
 selected_details = {
@@ -954,9 +1066,22 @@ selected_details = {
     "Camera Model": tk.BooleanVar(value=False),
     "Show Divider": tk.BooleanVar(value=False)
 }
+detail_label_keys = {
+    "ISO": "detail_iso",
+    "Shutter Speed": "detail_shutter_speed",
+    "F-stop": "detail_f_stop",
+    "Focal Length": "detail_focal_length",
+    "Date": "detail_date",
+    "Time": "detail_time",
+    "Camera Model": "detail_camera_model",
+    "Show Divider": "detail_show_divider"
+}
+
+language_refreshers = []
 
 # Misc settings
 show_preview = tk.BooleanVar(value=False)
+app_language = tk.StringVar(value="EN")
 
 # Font size percentages (percentage of image dimension)
 font_size_bottom = tk.DoubleVar(value=3.0)   # For bottom text (percentage of final image height with bars)
@@ -982,6 +1107,10 @@ def load_settings():
             # Load show preview
             if "show_preview" in settings:
                 show_preview.set(settings["show_preview"])
+
+            # Load language
+            if "app_language" in settings and settings["app_language"] in ("EN", "JP"):
+                app_language.set(settings["app_language"])
             
             # Load font sizes
             if "font_size_bottom" in settings:
@@ -997,6 +1126,7 @@ def save_settings():
         settings = {
             "selected_details": {key: var.get() for key, var in selected_details.items()},
             "show_preview": show_preview.get(),
+            "app_language": app_language.get(),
             "font_size_bottom": font_size_bottom.get(),
             "font_size_left": font_size_left.get()
         }
@@ -1006,115 +1136,125 @@ def save_settings():
     except Exception as e:
         print(f"Error saving settings: {e}")
 
-# Initialize settings_window global BEFORE the function
-settings_window = None
+def build_settings_panel(parent):
+    """Build the settings panel directly in the main window."""
+    parent.configure(bg="#1a1a1a")
 
-def open_settings_popup():
-    """Open settings popup to the right of the main window."""
-    global settings_window
-    
-    # If window already exists, bring it to front
-    if settings_window is not None and settings_window.winfo_exists():
-        settings_window.lift()
-        settings_window.focus()
-        return
-    
-    popup = tk.Toplevel(root)
-    settings_window = popup
-    popup.title("Details Settings")
-    popup_width = 300
-    popup_height = 750
-    
-    # Position popup to the left of the main window
-    root_x = root.winfo_x()
-    root_y = root.winfo_y()
-    popup_x = root_x - popup_width
-    popup_y = root_y
-    
-    popup.geometry(f"{popup_width}x{popup_height}+{popup_x}+{popup_y}")
-    popup.configure(bg="#2b2b2b")
+    canvas = tk.Canvas(parent, bg="#1a1a1a", highlightthickness=0)
+    scrollbar = tk.Scrollbar(parent, orient="vertical", command=canvas.yview)
+    scrollable_frame = tk.Frame(canvas, bg="#1a1a1a")
 
-    # Create scrollable frame
-    canvas = tk.Canvas(popup, bg="#2b2b2b", highlightthickness=0)
-    scrollbar = tk.Scrollbar(popup, orient="vertical", command=canvas.yview)
-    scrollable_frame = tk.Frame(canvas, bg="#2b2b2b")
-    
     scrollable_frame.bind(
         "<Configure>",
         lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
     )
-    
+
     canvas.create_window((0, 0), window=scrollable_frame, anchor="nw")
     canvas.configure(yscrollcommand=scrollbar.set)
-    
+
     canvas.pack(side="left", fill="both", expand=True)
     scrollbar.pack(side="right", fill="y")
 
-    tk.Label(scrollable_frame, text="STAMP ELEMENTS:", font=FONT_LARGE, bg="#2b2b2b", fg="#ffd900").pack(pady=10)
+    stamp_elements_label = tk.Label(scrollable_frame, text=tr("settings_stamp_elements"), font=FONT_LARGE, bg="#1a1a1a", fg="#ffd900")
+    stamp_elements_label.pack(pady=10)
 
+    detail_checkboxes = []
     for detail, var in selected_details.items():
-        checkbox = tk.Checkbutton(scrollable_frame, text=detail, variable=var, font=FONT_NORMAL, bg="#2b2b2b", fg="#e6e6e6", 
-                                  selectcolor="#444444", activebackground="#2b2b2b", activeforeground="#ffd900")
+        checkbox = tk.Checkbutton(
+            scrollable_frame, text=tr(detail_label_keys.get(detail, detail)), variable=var, font=FONT_NORMAL, bg="#1a1a1a", fg="#e6e6e6",
+            selectcolor="#444444", activebackground="#1a1a1a", activeforeground="#ffd900"
+        )
         checkbox.pack(anchor="w", padx=20, pady=5)
+        detail_checkboxes.append((checkbox, detail_label_keys.get(detail, detail)))
 
-    # MISC section
-    tk.Label(scrollable_frame, text="MISC:", font=FONT_LARGE, bg="#2b2b2b", fg="#ffd900").pack(pady=(15, 10))
-    preview_checkbox = tk.Checkbutton(scrollable_frame, text="Show Preview", variable=show_preview, font=FONT_NORMAL, bg="#2b2b2b", fg="#e6e6e6", 
-                                      selectcolor="#444444", activebackground="#2b2b2b", activeforeground="#ffd900")
+    misc_label = tk.Label(scrollable_frame, text=tr("settings_misc"), font=FONT_LARGE, bg="#1a1a1a", fg="#ffd900")
+    misc_label.pack(pady=(15, 10))
+    preview_checkbox = tk.Checkbutton(
+        scrollable_frame, text=tr("settings_show_preview"), variable=show_preview, font=FONT_NORMAL, bg="#1a1a1a", fg="#e6e6e6",
+        selectcolor="#444444", activebackground="#1a1a1a", activeforeground="#ffd900"
+    )
     preview_checkbox.pack(anchor="w", padx=20, pady=5)
-    
-    # Font size section
-    tk.Label(scrollable_frame, text="FONT SIZE:", font=FONT_LARGE, bg="#2b2b2b", fg="#ffd900").pack(pady=(15, 10))
-    
-    # Bottom text font size slider
-    bottom_label_frame = tk.Frame(scrollable_frame, bg="#2b2b2b")
+
+    language_row = tk.Frame(scrollable_frame, bg="#1a1a1a")
+    language_row.pack(fill="x", padx=20, pady=6)
+
+    language_label = tk.Label(language_row, text=tr("settings_language"), font=FONT_NORMAL, bg="#1a1a1a", fg="#e6e6e6")
+    language_label.pack(side="left")
+    language_dropdown = tk.OptionMenu(language_row, app_language, "EN", "JP")
+    language_dropdown.config(
+        font=FONT_NORMAL, bg="#3a3a3a", fg="white", relief="ridge", bd=1, activebackground="#4a4a4a",
+        activeforeground="white", highlightthickness=0
+    )
+    language_dropdown["menu"].config(
+        bg="#3a3a3a", fg="white", activebackground="#4a4a4a", activeforeground="white", font=FONT_NORMAL
+    )
+    language_dropdown.pack(side="right")
+
+    font_size_label = tk.Label(scrollable_frame, text=tr("settings_font_size"), font=FONT_LARGE, bg="#1a1a1a", fg="#ffd900")
+    font_size_label.pack(pady=(15, 10))
+
+    bottom_label_frame = tk.Frame(scrollable_frame, bg="#1a1a1a")
     bottom_label_frame.pack(fill="x", padx=20, pady=5)
-    
-    tk.Label(bottom_label_frame, text="Bottom Text %:", font=FONT_NORMAL, bg="#2b2b2b", fg="#e6e6e6").pack(side="left")
-    bottom_value_label = tk.Label(bottom_label_frame, text=f"{font_size_bottom.get():.1f}%", font=FONT_NORMAL, bg="#2b2b2b", fg="#ffd900", width=6)
+
+    bottom_text_label = tk.Label(bottom_label_frame, text=tr("settings_bottom_text_pct"), font=FONT_NORMAL, bg="#1a1a1a", fg="#e6e6e6")
+    bottom_text_label.pack(side="left")
+    bottom_value_label = tk.Label(
+        bottom_label_frame, text=f"{font_size_bottom.get():.1f}%", font=FONT_NORMAL, bg="#1a1a1a", fg="#ffd900", width=6
+    )
     bottom_value_label.pack(side="right")
-    
+
     def update_bottom_label(*args):
         bottom_value_label.config(text=f"{font_size_bottom.get():.1f}%")
-    
+
     font_size_bottom.trace_add("write", update_bottom_label)
-    
-    bottom_slider = tk.Scale(scrollable_frame, from_=1, to=5, orient="horizontal", variable=font_size_bottom,
-                            bg="#3a3a3a", fg="#ffd900", troughcolor="#1a1a1a", highlightthickness=0,
-                            resolution=0.1, showvalue=0)
+
+    bottom_slider = tk.Scale(
+        scrollable_frame, from_=1, to=5, orient="horizontal", variable=font_size_bottom,
+        bg="#3a3a3a", fg="#ffd900", troughcolor="#1a1a1a", highlightthickness=0,
+        resolution=0.1, showvalue=0
+    )
     bottom_slider.pack(fill="x", padx=20, pady=5)
-    
-    # Left text font size slider
-    left_label_frame = tk.Frame(scrollable_frame, bg="#2b2b2b")
+
+    left_label_frame = tk.Frame(scrollable_frame, bg="#1a1a1a")
     left_label_frame.pack(fill="x", padx=20, pady=5)
-    
-    tk.Label(left_label_frame, text="Left Text %:", font=FONT_NORMAL, bg="#2b2b2b", fg="#e6e6e6").pack(side="left")
-    left_value_label = tk.Label(left_label_frame, text=f"{font_size_left.get():.1f}%", font=FONT_NORMAL, bg="#2b2b2b", fg="#ffd900", width=6)
+
+    left_text_label = tk.Label(left_label_frame, text=tr("settings_left_text_pct"), font=FONT_NORMAL, bg="#1a1a1a", fg="#e6e6e6")
+    left_text_label.pack(side="left")
+    left_value_label = tk.Label(
+        left_label_frame, text=f"{font_size_left.get():.1f}%", font=FONT_NORMAL, bg="#1a1a1a", fg="#ffd900", width=6
+    )
     left_value_label.pack(side="right")
-    
+
     def update_left_label(*args):
         left_value_label.config(text=f"{font_size_left.get():.1f}%")
-    
+
     font_size_left.trace_add("write", update_left_label)
-    
-    left_slider = tk.Scale(scrollable_frame, from_=1, to=5, orient="horizontal", variable=font_size_left,
-                          bg="#3a3a3a", fg="#ffd900", troughcolor="#1a1a1a", highlightthickness=0,
-                          resolution=0.1, showvalue=0)
+
+    left_slider = tk.Scale(
+        scrollable_frame, from_=1, to=5, orient="horizontal", variable=font_size_left,
+        bg="#3a3a3a", fg="#ffd900", troughcolor="#1a1a1a", highlightthickness=0,
+        resolution=0.1, showvalue=0
+    )
     left_slider.pack(fill="x", padx=20, pady=5)
 
-    tk.Button(popup, text="Save", command=lambda: (save_settings(), popup.destroy()), font=FONT_NORMAL, bg="#444444", fg="#e6e6e6", 
-              activebackground="#555555", activeforeground="#ffffff").pack(pady=10)
-    
-    # Handle window close
-    def on_closing():
-        global settings_window
-        settings_window = None
-        popup.destroy()
-    
-    popup.protocol("WM_DELETE_WINDOW", on_closing)
+    def refresh_settings_texts():
+        stamp_elements_label.config(text=tr("settings_stamp_elements"))
+        for checkbox, key in detail_checkboxes:
+            checkbox.config(text=tr(key))
+        misc_label.config(text=tr("settings_misc"))
+        preview_checkbox.config(text=tr("settings_show_preview"))
+        language_label.config(text=tr("settings_language"))
+        font_size_label.config(text=tr("settings_font_size"))
+        bottom_text_label.config(text=tr("settings_bottom_text_pct"))
+        left_text_label.config(text=tr("settings_left_text_pct"))
+
+    language_refreshers.append(refresh_settings_texts)
+
+# Build embedded settings panel
+build_settings_panel(settings_host)
 
 # --- Drop Zone ---
-drop_frame, drop_label, drop_inner = create_drop_zone(root, "Drag & Drop JPG Files Here", icon=tray_icon)
+drop_frame, drop_label, drop_inner = create_drop_zone(center_frame, tr("drop_hint"), icon=tray_icon)
 drop_frame.drop_target_register(DND_FILES)
 drop_frame.dnd_bind("<<Drop>>", drop_files)
 
@@ -1124,8 +1264,8 @@ def update_mode_ui(*a):
     if mode_var.get():  # Stitch mode
         root.config(bg="#2a1a1a")
         title_frame.config(bg="#3a1a1a")
-        title_label.config(text="STITCH", bg="#3a1a1a", fg="#ff6b6b")
-        drop_label.config(text="Drag & Drop JPG Files Here", bg="#2b1a1a", fg="#e6e6e6")
+        title_label.config(text=tr("title_stitch"), bg="#3a1a1a", fg="#ff6b6b")
+        drop_label.config(text=tr("drop_hint"), bg="#2b1a1a", fg="#e6e6e6")
         drop_frame.config(bg="#2b1a1a", highlightbackground="#6b3a3a")
         drop_inner.config(bg="#2b1a1a")
         # Update icon label background
@@ -1141,8 +1281,8 @@ def update_mode_ui(*a):
     else:  # Ratio mode
         root.config(bg="#1a1a1a")
         title_frame.config(bg="#1a1a1a")
-        title_label.config(text="RATIO", bg="#1a1a1a", fg="#ffd900")
-        drop_label.config(text="Drag & Drop JPG Files Here", bg="#2b2b2b", fg="#e6e6e6")
+        title_label.config(text=tr("title_ratio"), bg="#1a1a1a", fg="#ffd900")
+        drop_label.config(text=tr("drop_hint"), bg="#2b2b2b", fg="#e6e6e6")
         drop_frame.config(bg="#2b2b2b", highlightbackground="#5a5a5a")
         drop_inner.config(bg="#2b2b2b")
         # Update icon label background
@@ -1159,10 +1299,10 @@ def update_mode_ui(*a):
 mode_var.trace_add("write", update_mode_ui)
 
 # --- Custom Title Input ---
-title_input_frame = tk.Frame(root, bg="#1a1a1a")
+title_input_frame = tk.Frame(center_frame, bg="#1a1a1a")
 title_input_frame.pack(pady=8, padx=20, fill="x")
 
-title_label_text = tk.Label(title_input_frame, text="Custom Title:", font=FONT_NORMAL, bg="#1a1a1a", fg="#ffd900")
+title_label_text = tk.Label(title_input_frame, text=tr("custom_title"), font=FONT_NORMAL, bg="#1a1a1a", fg="#ffd900")
 title_label_text.pack(side="left", padx=(0, 8))
 
 custom_title_var = tk.StringVar(value="")
@@ -1170,63 +1310,37 @@ title_entry = tk.Entry(title_input_frame, textvariable=custom_title_var, font=FO
                        bg="#2b2b2b", fg="#e6e6e6", insertbackground="#ffd900", relief="flat", bd=1)
 title_entry.pack(side="left", fill="x", expand=True)
 
-clear_title_btn = tk.Button(title_input_frame, text="Clear", command=lambda: custom_title_var.set(""),
+clear_title_btn = tk.Button(title_input_frame, text=tr("clear"), command=lambda: custom_title_var.set(""),
                             font=FONT_SMALL, bg="#3a3a3a", fg="#888888", relief="ridge", bd=1, cursor="hand2")
 clear_title_btn.pack(side="left", padx=(8, 0))
 
 # --- Buttons ---
-button_row = tk.Frame(root)
+button_row = tk.Frame(center_frame)
 button_row.pack(pady=10)
 
-btn_transfer = modern_button(button_row, "Transfer", transfer_from_sd, icon=move_icon)
+btn_transfer = modern_button(button_row, tr("btn_transfer"), transfer_from_sd, icon=move_icon)
 btn_transfer.grid(row=0, column=0, padx=8)
 
-btn_match = modern_button(button_row, "Match NEFs", match_nefs, icon=match_icon)
+btn_match = modern_button(button_row, tr("btn_match_nefs"), match_nefs, icon=match_icon)
 btn_match.grid(row=0, column=1, padx=8)
 
-btn_move = modern_button(button_row, "Move NEFs", move_nefs, icon=move_icon)
-btn_move.grid(row=0, column=2, padx=8)
+def build_explorer_panel(parent):
+    """Build the explorer panel directly in the main window."""
+    parent.configure(bg="#1a1a1a")
 
-# --- Explorer Popup Window ---
-explorer_window = None
-
-def open_explorer_popup():
-    """Open a file explorer popup window to the right of the main window."""
-    global explorer_window
-    
-    # If window already exists, bring it to front
-    if explorer_window is not None and explorer_window.winfo_exists():
-        explorer_window.lift()
-        explorer_window.focus()
-        return
-    
-    # Create new window
-    explorer_window = tk.Toplevel(root)
-    explorer_window.title("Edited Images")
-    explorer_window.geometry("500x750")
-    
-    # Position to the right of main window
-    root_x = root.winfo_x()
-    root_width = root.winfo_width()
-    root_y = root.winfo_y()
-    explorer_window.geometry(f"+{root_x + root_width + 10}+{root_y}")
-    
-    # Configure window styling
-    explorer_window.config(bg="#1a1a1a")
-    
     # Edited folder path
     EDITED_DIR = Path(r"C:\Users\Koshi\Pictures\Wireless Transmitter Utility\Z50_2 2024920\DCIM\Edited")
     
     # --- Path display ---
-    path_frame = tk.Frame(explorer_window, bg="#2b2b2b")
+    path_frame = tk.Frame(parent, bg="#2b2b2b")
     path_frame.pack(fill="x", padx=8, pady=8)
     
-    path_label = tk.Label(path_frame, text=f"? Edited Images", 
+    path_label = tk.Label(path_frame, text=tr("explorer_title"), 
                           font=FONT_SMALL, fg="#ffd900", bg="#2b2b2b")
     path_label.pack(anchor="w")
     
     # --- Buttons frame ---
-    nav_frame = tk.Frame(explorer_window, bg="#1a1a1a")
+    nav_frame = tk.Frame(parent, bg="#1a1a1a")
     nav_frame.pack(fill="x", padx=8, pady=4)
     
     # Load folder icon for the button
@@ -1240,7 +1354,7 @@ def open_explorer_popup():
         icon_lbl = tk.Label(open_folder_frame, image=folder_icon, bg="#3a3a3a")
         icon_lbl.pack(side="left", padx=(6, 2))
     
-    open_folder_txt = tk.Label(open_folder_frame, text="Open Folder", font=FONT_NORMAL,
+    open_folder_txt = tk.Label(open_folder_frame, text=tr("explorer_open_folder"), font=FONT_NORMAL,
                               bg="#3a3a3a", fg="white", padx=10, pady=6, cursor="hand2")
     open_folder_txt.pack(side="left", padx=(2, 8))
     
@@ -1281,17 +1395,17 @@ def open_explorer_popup():
         w.bind("<ButtonPress-1>", open_folder_press)
         w.bind("<ButtonRelease-1>", open_folder_release)
     
-    refresh_btn = tk.Button(nav_frame, text="Refresh", 
+    refresh_btn = tk.Button(nav_frame, text=tr("explorer_refresh"), 
                             command=lambda: refresh_thumbnails(),
                             font=FONT_NORMAL, bg="#3a3a3a", fg="white",
                             relief="ridge", bd=1, cursor="hand2")
     refresh_btn.pack(side="left", padx=4, pady=4)
     
     # --- Limit selector frame ---
-    limit_frame = tk.Frame(explorer_window, bg="#1a1a1a")
+    limit_frame = tk.Frame(parent, bg="#1a1a1a")
     limit_frame.pack(fill="x", padx=8, pady=4)
     
-    limit_label = tk.Label(limit_frame, text="Show latest:", 
+    limit_label = tk.Label(limit_frame, text=tr("explorer_show_latest"), 
                            font=FONT_NORMAL, fg="#ffd900", bg="#1a1a1a")
     limit_label.pack(side="left", padx=(0, 8))
     
@@ -1310,7 +1424,7 @@ def open_explorer_popup():
     selection_label.pack(side="right", padx=8)
     
     # --- Scrollable thumbnail frame ---
-    list_frame = tk.Frame(explorer_window, bg="#1a1a1a")
+    list_frame = tk.Frame(parent, bg="#1a1a1a")
     list_frame.pack(fill="both", expand=True, padx=8, pady=8)
     
     scrollbar = tk.Scrollbar(list_frame, bg="#3a3a3a")
@@ -1344,7 +1458,7 @@ def open_explorer_popup():
     # We'll do this after creating thumbnails to ensure all widgets exist
     def setup_mousewheel():
         """Setup mousewheel binding after widgets are created."""
-        bind_mousewheel_recursive(explorer_window)
+        bind_mousewheel_recursive(parent)
     
     # Store image file paths and selected states
     image_file_paths = []
@@ -1353,7 +1467,7 @@ def open_explorer_popup():
     def update_selection_label():
         """Update the selection counter label."""
         if selected_indices:
-            selection_label.config(text=f"Selected: {len(selected_indices)}", fg="#ffd900")
+            selection_label.config(text=f"{tr('explorer_selected_prefix')}: {len(selected_indices)}", fg="#ffd900")
         else:
             selection_label.config(text="", fg="#888888")
     
@@ -1407,11 +1521,11 @@ def open_explorer_popup():
                     img_label.config(image=photo, relief="flat", bd=0, width=96, height=96)
                     img_label.image = photo  # Keep reference
                 
-                explorer_window.after(0, update_ui)
+                parent.after(0, update_ui)
             except Exception as e:
                 def show_error():
                     img_label.config(text="?", fg="#ff6b6b", font=("Arial", 24))
-                explorer_window.after(0, show_error)
+                parent.after(0, show_error)
         
         # Load thumbnails in background threads for parallelism
         thumb_thread = threading.Thread(target=load_thumbnail, daemon=True)
@@ -1512,7 +1626,7 @@ def open_explorer_popup():
     def process_selected_batch():
         """Process all selected images in batch."""
         if not selected_indices:
-            messagebox.showwarning("No Selection", "Please select images to process")
+            messagebox.showwarning(tr("warn_no_selection_title"), tr("warn_no_selection_msg"))
             return
         
         # Get the selected file paths
@@ -1531,20 +1645,20 @@ def open_explorer_popup():
         drop_files(fake_event)
         
         # Update status and clear selection (no refresh needed - files are already processed)
-        status_label.config(text=f"Processed {len(selected_files)} image(s)")
+        status_label.config(text=tr("status_processed_images").format(count=len(selected_files)))
         update_selection_label()
     
     # --- Batch processing buttons ---
-    button_frame = tk.Frame(explorer_window, bg="#1a1a1a")
+    button_frame = tk.Frame(parent, bg="#1a1a1a")
     button_frame.pack(fill="x", padx=8, pady=4)
     
-    clear_btn = tk.Button(button_frame, text="Clear", 
+    clear_btn = tk.Button(button_frame, text=tr("clear"), 
                          command=lambda: (selected_indices.clear(), update_selection_label()),
                          font=FONT_NORMAL, bg="#3a3a3a", fg="white",
                          relief="ridge", bd=1, cursor="hand2")
     clear_btn.pack(side="left", padx=4)
     
-    process_batch_btn = tk.Button(button_frame, text="Process Selected", 
+    process_batch_btn = tk.Button(button_frame, text=tr("explorer_process_selected"), 
                                  command=process_selected_batch,
                                  font=FONT_NORMAL, bg="#3a3a3a", fg="#ffd900",
                                  relief="ridge", bd=1, cursor="hand2", 
@@ -1554,26 +1668,25 @@ def open_explorer_popup():
 
     # Populate initial thumbnails
     refresh_thumbnails()
-    
-    # Handle window close
-    def on_closing():
-        global explorer_window
-        try:
-            canvas.unbind("<MouseWheel>")
-        except:
-            pass
-        explorer_window = None
-        explorer_window_ref.destroy()
-    
-    explorer_window_ref = explorer_window
-    explorer_window.protocol("WM_DELETE_WINDOW", on_closing)
 
-explorer_icon = load_icon("folder.png", size=(20, 20))
-btn_explorer = modern_button(button_row, "Open Explorer", open_explorer_popup, icon=explorer_icon)
-btn_explorer.grid(row=0, column=2, padx=8)
+    def refresh_explorer_texts():
+        path_label.config(text=tr("explorer_title"))
+        open_folder_txt.config(text=tr("explorer_open_folder"))
+        refresh_btn.config(text=tr("explorer_refresh"))
+        limit_label.config(text=tr("explorer_show_latest"))
+        clear_btn.config(text=tr("clear"))
+        process_batch_btn.config(text=tr("explorer_process_selected"))
+        update_selection_label()
+
+    language_refreshers.append(refresh_explorer_texts)
+    
+    return parent
+
+# Build embedded explorer panel
+build_explorer_panel(explorer_host)
 
 # --- Declare toggle frames early for update_mode_ui ---
-toggles_frame = tk.Frame(root)
+toggles_frame = tk.Frame(center_frame)
 ratio_row = tk.Frame(toggles_frame)
 mode_row = tk.Frame(toggles_frame)
 details_row = tk.Frame(toggles_frame)
@@ -1610,13 +1723,13 @@ update_ratio_colors()
 # --- Row 1: Mode Toggle (Ratio/Stitch) ---
 mode_row.grid(row=0, column=1, padx=12, pady=6)
 
-mode_ratio = tk.Label(mode_row, text="Ratio", font=FONT_LARGE)
+mode_ratio = tk.Label(mode_row, text=tr("mode_ratio"), font=FONT_LARGE)
 mode_ratio.pack(side="left", padx=6)
 
 mode_toggle = ToggleSwitch(mode_row, variable=mode_var)
 mode_toggle.pack(side="left")
 
-mode_stitch = tk.Label(mode_row, text="Stitch", font=FONT_LARGE)
+mode_stitch = tk.Label(mode_row, text=tr("mode_stitch"), font=FONT_LARGE)
 mode_stitch.pack(side="left", padx=6)
 
 def update_mode_colors(*a):
@@ -1635,13 +1748,13 @@ details_var = tk.BooleanVar(value=False)
 
 details_row.grid(row=1, column=0, padx=12, pady=6)
 
-details_off = tk.Label(details_row, text="Clean", font=FONT_LARGE)
+details_off = tk.Label(details_row, text=tr("details_clean"), font=FONT_LARGE)
 details_off.pack(side="left", padx=6)
 
 details_toggle = ToggleSwitch(details_row, variable=details_var)
 details_toggle.pack(side="left")
 
-details_on = tk.Label(details_row, text="Stamped", font=FONT_LARGE)
+details_on = tk.Label(details_row, text=tr("details_stamped"), font=FONT_LARGE)
 details_on.pack(side="left", padx=6)
 
 def update_details_colors(*a):
@@ -1773,6 +1886,21 @@ class FontDropdown(tk.Frame):
         canvas.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
         
+        self._wheel_widgets = []
+
+        # Bind mousewheel locally to dropdown widgets only.
+        def on_mousewheel(event):
+            try:
+                if canvas.winfo_exists():
+                    canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+            except tk.TclError:
+                pass
+            return "break"
+
+        for w in (canvas, scrollable_frame, scrollbar):
+            w.bind("<MouseWheel>", on_mousewheel)
+            self._wheel_widgets.append(w)
+
         # Create button for each font
         self.font_buttons = []
         for i, (font_name, font_file) in enumerate(zip(self.font_display_names, self.font_list)):
@@ -1801,23 +1929,11 @@ class FontDropdown(tk.Frame):
                     btn.config(bg="#3a3a3a", relief="sunken")
                 
                 self.font_buttons.append(btn)
+                btn.bind("<MouseWheel>", on_mousewheel)
+                self._wheel_widgets.append(btn)
                 
             except Exception as e:
                 print(f"Error creating font preview for {font_name}: {e}")
-        
-        # Bind mousewheel for scrolling
-        def on_mousewheel(event):
-            canvas.yview_scroll(int(-1*(event.delta/120)), "units")
-        
-        canvas.bind_all("<MouseWheel>", on_mousewheel)
-        
-        # Bind window close
-        def on_close():
-            try:
-                canvas.unbind_all("<MouseWheel>")
-            except:
-                pass
-            self.close_dropdown()
         
         self.dropdown_window.bind("<FocusOut>", lambda e: self.close_dropdown())
         
@@ -1826,6 +1942,13 @@ class FontDropdown(tk.Frame):
     
     def close_dropdown(self):
         """Close the dropdown menu."""
+        for w in getattr(self, "_wheel_widgets", []):
+            try:
+                w.unbind("<MouseWheel>")
+            except:
+                pass
+        self._wheel_widgets = []
+
         if self.dropdown_window:
             try:
                 self.dropdown_window.destroy()
@@ -1904,12 +2027,36 @@ def update_mode_visibility(*a):
 mode_var.trace_add("write", update_mode_visibility)
 
 # --- Status ---
-status_label = tk.Label(root, text="Waiting for files...", font=FONT_LARGE, 
+status_label = tk.Label(center_frame, text=tr("status_waiting"), font=FONT_LARGE, 
                        wraplength=500, justify="center", fg="#e6e6e6")
 status_label.pack(pady=10, padx=20, fill="x")
 
+def refresh_localized_ui(*a):
+    refresh_translations()
+    apply_ui_font_for_language()
+    active_family = FONT_NORMAL.cget("family")
+    title_label.config(font=(active_family, 16, "bold"))
+    update_mode_ui()
+    title_label_text.config(text=tr("custom_title"))
+    clear_title_btn.config(text=tr("clear"))
+    btn_transfer.txt_lbl.config(text=tr("btn_transfer"))
+    btn_match.txt_lbl.config(text=tr("btn_match_nefs"))
+    mode_ratio.config(text=tr("mode_ratio"))
+    mode_stitch.config(text=tr("mode_stitch"))
+    details_off.config(text=tr("details_clean"))
+    details_on.config(text=tr("details_stamped"))
+    update_font_selector_state()
+    waiting_texts = {"Waiting for files...", "ファイル待機中..."}
+    if status_label.cget("text") in waiting_texts:
+        status_label.config(text=tr("status_waiting"))
+    for callback in language_refreshers:
+        callback()
+
+app_language.trace_add("write", refresh_localized_ui)
+
 # Load settings at startup
 load_settings()
+refresh_localized_ui()
 
 # Save settings on exit
 def on_exit():
