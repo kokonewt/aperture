@@ -1883,9 +1883,6 @@ def build_explorer_panel(parent):
     process_batch_btn.pack(side="left", padx=4)
     
 
-    # Populate initial thumbnails
-    refresh_thumbnails()
-
     def refresh_explorer_paths():
         edited_dir = get_edited_dir()
         if edited_dir:
@@ -1898,7 +1895,8 @@ def build_explorer_panel(parent):
             selected_indices.clear()
             update_selection_label()
 
-    refresh_explorer_paths()
+    # Defer first thumbnail scan until after initial UI paint.
+    parent.after(1, refresh_explorer_paths)
     path_refreshers.append(refresh_explorer_paths)
 
     def refresh_explorer_texts():
@@ -1908,7 +1906,11 @@ def build_explorer_panel(parent):
         clear_btn.config(text=tr("clear"))
         process_batch_btn.config(text=tr("explorer_process_selected"))
         update_selection_label()
-        refresh_explorer_paths()
+        edited_dir = get_edited_dir()
+        if edited_dir:
+            path_label.config(text=f"{tr('explorer_title')}: {edited_dir}")
+        else:
+            path_label.config(text=f"{tr('explorer_title')}: (not set)")
 
     language_refreshers.append(refresh_explorer_texts)
     
@@ -2022,7 +2024,8 @@ class FontDropdown(tk.Frame):
         self.is_open = False
         self.selected_index = 0
         self.font_images = {}  # Store PhotoImage references
-        self.font_objects = {}  # Store actual font objects
+        self.font_objects = {}  # Lazy cache of loaded font objects
+        self.display_to_file = {display: full for display, full in zip(self.font_display_names, self.font_list)}
         
         # Find initial index
         display_value = self.selected_font.replace(".ttf", "")
@@ -2030,9 +2033,6 @@ class FontDropdown(tk.Frame):
             self.selected_index = self.font_display_names.index(display_value)
         except ValueError:
             self.selected_index = 0
-        
-        # Pre-load all fonts
-        self.load_all_fonts()
         
         # Create button to show selected font
         self.button = tk.Button(self, text=font_display_names[self.selected_index], 
@@ -2044,20 +2044,16 @@ class FontDropdown(tk.Frame):
         self.dropdown_window = None
         self.canvas = None
     
-    def load_all_fonts(self):
-        """Pre-load all fonts for faster rendering."""
-        for font_name, font_file in zip(self.font_display_names, self.font_list):
-            try:
-                font_path = resource_path(f"resources/fonts/{font_file}")
-                font_obj = ImageFont.truetype(font_path, 14)
-                self.font_objects[font_name] = font_obj
-            except Exception:
-                # Fallback to default font
-                self.font_objects[font_name] = ImageFont.load_default()
-    
     def create_font_preview(self, font_name, size=14):
         """Create a PIL image of the font name rendered in that font."""
         try:
+            if font_name not in self.font_objects:
+                font_file = self.display_to_file.get(font_name)
+                if font_file:
+                    font_path = resource_path(f"resources/fonts/{font_file}")
+                    self.font_objects[font_name] = ImageFont.truetype(font_path, size)
+                else:
+                    self.font_objects[font_name] = ImageFont.load_default()
             font = self.font_objects.get(font_name, ImageFont.load_default())
         except Exception:
             font = ImageFont.load_default()
