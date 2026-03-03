@@ -24,28 +24,130 @@ def resource_path(relative_path):
 LANGUAGE_FILES = {"EN": "en.json", "JP": "jp.json"}
 FALLBACK_TRANSLATIONS = {}
 ACTIVE_TRANSLATIONS = {}
+BUILTIN_TRANSLATIONS = {
+    "EN": {
+        "title_ratio": "RATIO",
+        "title_stitch": "STITCH",
+        "drop_hint": "Drag & Drop JPG Files Here",
+        "custom_title": "Custom Title:",
+        "clear": "Clear",
+        "btn_transfer": "Transfer",
+        "btn_match_nefs": "Match NEFs",
+        "btn_move_nefs": "Move NEFs",
+        "mode_ratio": "Ratio",
+        "mode_stitch": "Stitch",
+        "details_clean": "Clean",
+        "details_stamped": "Stamped",
+        "status_waiting": "Waiting for files...",
+        "status_processed_images": "Processed {count} image(s)",
+        "settings_stamp_elements": "STAMP ELEMENTS:",
+        "settings_misc": "MISC:",
+        "settings_show_preview": "Show Preview",
+        "settings_language": "Language:",
+        "settings_font_size": "FONT SIZE:",
+        "settings_bottom_text_pct": "Bottom Text %:",
+        "settings_left_text_pct": "Left Text %:",
+        "settings_save": "Save Settings",
+        "detail_iso": "ISO",
+        "detail_shutter_speed": "Shutter Speed",
+        "detail_f_stop": "F-stop",
+        "detail_focal_length": "Focal Length",
+        "detail_date": "Date",
+        "detail_time": "Time",
+        "detail_camera_model": "Camera Model",
+        "detail_show_divider": "Show Divider",
+        "explorer_title": "Edited Images",
+        "explorer_open_folder": "Open Folder",
+        "explorer_refresh": "Refresh",
+        "explorer_show_latest": "Show latest:",
+        "explorer_selected_prefix": "Selected",
+        "explorer_process_selected": "Process Selected",
+        "warn_no_selection_title": "No Selection",
+        "warn_no_selection_msg": "Please select images to process"
+    },
+    "JP": {
+        "title_ratio": "比率",
+        "title_stitch": "結合",
+        "drop_hint": "ここにJPGファイルをドラッグ＆ドロップ",
+        "custom_title": "カスタムタイトル:",
+        "clear": "クリア",
+        "btn_transfer": "転送",
+        "btn_match_nefs": "NEF照合",
+        "btn_move_nefs": "NEF移動",
+        "mode_ratio": "比率",
+        "mode_stitch": "結合",
+        "details_clean": "クリーン",
+        "details_stamped": "スタンプ",
+        "status_waiting": "ファイル待機中...",
+        "status_processed_images": "{count}枚を処理しました",
+        "settings_stamp_elements": "スタンプ項目:",
+        "settings_misc": "その他:",
+        "settings_show_preview": "プレビューを表示",
+        "settings_language": "言語:",
+        "settings_font_size": "フォントサイズ:",
+        "settings_bottom_text_pct": "下部テキスト %:",
+        "settings_left_text_pct": "左テキスト %:",
+        "settings_save": "設定を保存",
+        "detail_iso": "ISO",
+        "detail_shutter_speed": "シャッタースピード",
+        "detail_f_stop": "F値",
+        "detail_focal_length": "焦点距離",
+        "detail_date": "日付",
+        "detail_time": "時刻",
+        "detail_camera_model": "カメラモデル",
+        "detail_show_divider": "区切り線を表示",
+        "explorer_title": "編集済み画像",
+        "explorer_open_folder": "フォルダを開く",
+        "explorer_refresh": "更新",
+        "explorer_show_latest": "最新表示:",
+        "explorer_selected_prefix": "選択中",
+        "explorer_process_selected": "選択を処理",
+        "warn_no_selection_title": "未選択",
+        "warn_no_selection_msg": "処理する画像を選択してください"
+    }
+}
 
 def _load_translation_file(lang_code):
     filename = LANGUAGE_FILES.get(lang_code, LANGUAGE_FILES["EN"])
-    path = Path(resource_path(f"locales/{filename}"))
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except Exception as e:
-        print(f"Localization load error ({lang_code}): {e}")
-        return {}
+    candidate_paths = []
+
+    # Normal runtime path (source tree / PyInstaller _MEIPASS).
+    candidate_paths.append(Path(resource_path(f"locales/{filename}")))
+
+    # Nearby paths as fallback for different launch contexts.
+    candidate_paths.append(Path(__file__).resolve().parent / "locales" / filename)
+    if getattr(sys, "_MEIPASS", None):
+        candidate_paths.append(Path(sys._MEIPASS) / "locales" / filename)
+    candidate_paths.append(Path(sys.executable).resolve().parent / "locales" / filename)
+
+    seen = set()
+    for path in candidate_paths:
+        if path in seen:
+            continue
+        seen.add(path)
+        if not path.exists():
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+        except Exception as e:
+            print(f"Localization load error ({lang_code}) at {path}: {e}")
+    return {}
 
 def refresh_translations():
     global FALLBACK_TRANSLATIONS, ACTIVE_TRANSLATIONS
     if not FALLBACK_TRANSLATIONS:
-        FALLBACK_TRANSLATIONS = _load_translation_file("EN")
+        FALLBACK_TRANSLATIONS = dict(BUILTIN_TRANSLATIONS["EN"])
+        FALLBACK_TRANSLATIONS.update(_load_translation_file("EN"))
     lang_code = "EN"
     try:
         lang_code = app_language.get()
     except Exception:
         pass
-    ACTIVE_TRANSLATIONS = _load_translation_file(lang_code)
+    ACTIVE_TRANSLATIONS = dict(BUILTIN_TRANSLATIONS.get(lang_code, BUILTIN_TRANSLATIONS["EN"]))
+    ACTIVE_TRANSLATIONS.update(_load_translation_file(lang_code))
 
 def tr(key):
     return ACTIVE_TRANSLATIONS.get(key, FALLBACK_TRANSLATIONS.get(key, key))
