@@ -667,12 +667,18 @@ def process_images(filepaths):
 
         img = Image.open(file)
         w, h = img.size
-        # Respect the UI toggle: use 1.91:1 when wide mode enabled, otherwise 4:5
+        # Respect the UI ratio selection.
         try:
-            use_wide = wide_var.get()
+            selected_ratio = ratio_var.get()
         except NameError:
-            use_wide = False
-        target_ratio = 1.91 if use_wide else 4 / 5
+            selected_ratio = "4:5"
+
+        ratio_map = {
+            "4:5": 4 / 5,
+            "1.91:1": 1.91,
+            "1:1": 1.0,
+        }
+        target_ratio = ratio_map.get(selected_ratio, 4 / 5)
 
         if w / h > target_ratio:
             new_h = int(w / target_ratio)
@@ -1227,6 +1233,7 @@ path_refreshers = []
 show_preview = tk.BooleanVar(value=False)
 app_language = tk.StringVar(value="EN")
 root_dir_var = tk.StringVar(value="")
+ratio_var = tk.StringVar(value="4:5")
 
 # Font size percentages (percentage of image dimension)
 font_size_bottom = tk.DoubleVar(value=3.0)   # For bottom text (percentage of final image height with bars)
@@ -1260,6 +1267,12 @@ def load_settings():
             # Load root directory
             if "root_dir" in settings:
                 root_dir_var.set(settings["root_dir"])
+
+            # Load ratio choice
+            if settings.get("ratio") in ("4:5", "1.91:1", "1:1"):
+                ratio_var.set(settings["ratio"])
+            elif "wide_ratio" in settings:
+                ratio_var.set("1.91:1" if settings["wide_ratio"] else "4:5")
             
             # Load font sizes
             if "font_size_bottom" in settings:
@@ -1277,6 +1290,7 @@ def save_settings():
             "show_preview": show_preview.get(),
             "app_language": app_language.get(),
             "root_dir": root_dir_var.get(),
+            "ratio": ratio_var.get(),
             "font_size_bottom": font_size_bottom.get(),
             "font_size_left": font_size_left.get()
         }
@@ -1485,6 +1499,7 @@ def update_mode_ui(*a):
         # Update toggle frames and buttons backgrounds
         toggles_frame.config(bg="#2a1a1a")
         ratio_row.config(bg="#2a1a1a")
+        ratio_label.config(bg="#2a1a1a")
         mode_row.config(bg="#2a1a1a")
         details_row.config(bg="#2a1a1a")
         empty_row.config(bg="#2a1a1a")
@@ -1502,6 +1517,7 @@ def update_mode_ui(*a):
         # Update toggle frames and buttons backgrounds
         toggles_frame.config(bg="#1a1a1a")
         ratio_row.config(bg="#1a1a1a")
+        ratio_label.config(bg="#1a1a1a")
         mode_row.config(bg="#1a1a1a")
         details_row.config(bg="#1a1a1a")
         empty_row.config(bg="#1a1a1a")
@@ -1676,6 +1692,7 @@ def build_explorer_panel(parent):
     # Store image file paths and selected states
     image_file_paths = []
     selected_indices = set()
+    thumbnail_states = {}
     
     def update_selection_label():
         """Update the selection counter label."""
@@ -1683,6 +1700,38 @@ def build_explorer_panel(parent):
             selection_label.config(text=f"{tr('explorer_selected_prefix')}: {len(selected_indices)}", fg="#ffd900")
         else:
             selection_label.config(text="", fg="#888888")
+
+    def apply_thumbnail_style(state):
+        """Apply the correct visual style for a thumbnail."""
+        is_selected = state["selected"]
+        is_hovered = state["hovered"]
+
+        if is_selected:
+            bg = "#4a7c4e"
+            highlight = "#5a9c5e"
+            details_fg = "#888888"
+        elif is_hovered:
+            bg = "#3a3a3a"
+            highlight = "#3a3a3a"
+            details_fg = "#888888"
+        else:
+            bg = "#2b2b2b"
+            highlight = "#3a3a3a"
+            details_fg = "#888888"
+
+        state["thumb_frame"].config(bg=bg, highlightbackground=highlight)
+        state["content_frame"].config(bg=bg)
+        state["info_frame"].config(bg=bg)
+        state["filename"].config(bg=bg, fg="#ffd900")
+        state["details"].config(bg=bg, fg=details_fg)
+
+    def clear_selection():
+        """Clear explorer selection and reset thumbnail highlight state."""
+        selected_indices.clear()
+        for state in thumbnail_states.values():
+            state["selected"] = False
+            apply_thumbnail_style(state)
+        update_selection_label()
     
     def create_thumbnail(parent, img_path, idx):
         """Create a thumbnail widget for an image with lazy loading and selection."""
@@ -1690,9 +1739,6 @@ def build_explorer_panel(parent):
                                highlightbackground="#3a3a3a", highlightthickness=1,
                                cursor="hand2")
         thumb_frame.pack(fill="x", padx=4, pady=4)
-        
-        # Store frame reference for selection highlighting
-        thumb_frame.idx = idx
         
         # Content frame
         content_frame = tk.Frame(thumb_frame, bg="#2b2b2b")
@@ -1744,41 +1790,35 @@ def build_explorer_panel(parent):
         thumb_thread = threading.Thread(target=load_thumbnail, daemon=True)
         thumb_thread.start()
         
-        # Selection state
-        is_selected = [False]
+        state = {
+            "selected": False,
+            "hovered": False,
+            "thumb_frame": thumb_frame,
+            "content_frame": content_frame,
+            "info_frame": info_frame,
+            "filename": filename,
+            "details": details,
+        }
+        thumbnail_states[idx] = state
         
         # Click handler for selection
         def on_click(e):
-            is_selected[0] = not is_selected[0]
-            if is_selected[0]:
+            state["selected"] = not state["selected"]
+            if state["selected"]:
                 selected_indices.add(idx)
-                thumb_frame.config(bg="#4a7c4e", highlightbackground="#5a9c5e")
-                content_frame.config(bg="#4a7c4e")
-                info_frame.config(bg="#4a7c4e")
-                filename.config(bg="#4a7c4e", fg="#ffd900")
-                details.config(bg="#4a7c4e")
             else:
                 selected_indices.discard(idx)
-                thumb_frame.config(bg="#2b2b2b", highlightbackground="#3a3a3a")
-                content_frame.config(bg="#2b2b2b")
-                info_frame.config(bg="#2b2b2b")
-                filename.config(bg="#2b2b2b", fg="#ffd900")
-                details.config(bg="#2b2b2b", fg="#888888")
-            
+            apply_thumbnail_style(state)
             update_selection_label()
         
         # Hover effect
         def on_enter(e):
-            if not is_selected[0]:
-                thumb_frame.config(bg="#3a3a3a")
-                content_frame.config(bg="#3a3a3a")
-                info_frame.config(bg="#3a3a3a")
+            state["hovered"] = True
+            apply_thumbnail_style(state)
         
         def on_leave(e):
-            if not is_selected[0]:
-                thumb_frame.config(bg="#2b2b2b")
-                content_frame.config(bg="#2b2b2b")
-                info_frame.config(bg="#2b2b2b")
+            state["hovered"] = False
+            apply_thumbnail_style(state)
         
         for widget in (thumb_frame, content_frame, info_frame, img_label, filename, details):
             widget.bind("<Enter>", on_enter)
@@ -1819,8 +1859,8 @@ def build_explorer_panel(parent):
                 # Clear existing widgets and selection
                 for widget in thumb_container.winfo_children():
                     widget.destroy()
-                selected_indices.clear()
-                update_selection_label()
+                thumbnail_states.clear()
+                clear_selection()
                 
                 image_file_paths = new_image_paths
                 
@@ -1861,7 +1901,7 @@ def build_explorer_panel(parent):
         fake_event = FakeEvent(selected_files)
         drop_files(fake_event)
         
-        # Update status and clear selection (no refresh needed - files are already processed)
+        # Keep selection active so the user can quickly reprocess the same set.
         status_label.config(text=tr("status_processed_images").format(count=len(selected_files)))
         update_selection_label()
     
@@ -1870,7 +1910,7 @@ def build_explorer_panel(parent):
     button_frame.pack(fill="x", padx=8, pady=4)
     
     clear_btn = tk.Button(button_frame, text=tr("clear"), 
-                         command=lambda: (selected_indices.clear(), update_selection_label()),
+                         command=clear_selection,
                          font=FONT_NORMAL, bg="#3a3a3a", fg="white",
                          relief="ridge", bd=1, cursor="hand2")
     clear_btn.pack(side="left", padx=4)
@@ -1892,8 +1932,8 @@ def build_explorer_panel(parent):
             path_label.config(text=f"{tr('explorer_title')}: (not set)")
             for widget in thumb_container.winfo_children():
                 widget.destroy()
-            selected_indices.clear()
-            update_selection_label()
+            thumbnail_states.clear()
+            clear_selection()
 
     # Defer first thumbnail scan until after initial UI paint.
     parent.after(1, refresh_explorer_paths)
@@ -1932,27 +1972,18 @@ toggles_frame.pack(pady=8)
 # --- Row 1: Ratio Toggle ---
 ratio_row.grid(row=0, column=0, padx=12, pady=6)
 
-wide_var = tk.BooleanVar(value=False)
+ratio_label = tk.Label(ratio_row, text=tr("title_ratio"), font=FONT_LARGE, bg="#1a1a1a", fg="#e6e6e6")
+ratio_label.pack(side="left", padx=(6, 10))
 
-ratio_45 = tk.Label(ratio_row, text="4:5", font=FONT_LARGE)
-ratio_45.pack(side="left", padx=6)
-
-toggle = ToggleSwitch(ratio_row, variable=wide_var)
-toggle.pack(side="left")
-
-ratio_191 = tk.Label(ratio_row, text="1.91:1", font=FONT_LARGE)
-ratio_191.pack(side="left", padx=6)
-
-def update_ratio_colors(*a):
-    if wide_var.get():
-        ratio_45.config(fg="#888888")
-        ratio_191.config(fg="#ffd900")
-    else:
-        ratio_45.config(fg="#ffd900")
-        ratio_191.config(fg="#888888")
-
-wide_var.trace_add("write", update_ratio_colors)
-update_ratio_colors()
+ratio_dropdown = tk.OptionMenu(ratio_row, ratio_var, "4:5", "1.91:1", "1:1", command=lambda *_: save_settings())
+ratio_dropdown.config(
+    font=FONT_NORMAL, bg="#3a3a3a", fg="white", relief="ridge", bd=1, activebackground="#4a4a4a",
+    activeforeground="white", highlightthickness=0, width=8
+)
+ratio_dropdown["menu"].config(
+    bg="#3a3a3a", fg="white", activebackground="#4a4a4a", activeforeground="white", font=FONT_NORMAL
+)
+ratio_dropdown.pack(side="left")
 
 # --- Row 1: Mode Toggle (Ratio/Stitch) ---
 mode_row.grid(row=0, column=1, padx=12, pady=6)
@@ -2269,6 +2300,7 @@ def refresh_localized_ui(*a):
     clear_title_btn.config(text=tr("clear"))
     btn_transfer.txt_lbl.config(text=tr("btn_transfer"))
     btn_match.txt_lbl.config(text=tr("btn_match_nefs"))
+    ratio_label.config(text=tr("title_ratio"))
     mode_ratio.config(text=tr("mode_ratio"))
     mode_stitch.config(text=tr("mode_stitch"))
     details_off.config(text=tr("details_clean"))
