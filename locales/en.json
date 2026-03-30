@@ -16,6 +16,8 @@
   "settings_stamp_elements": "STAMP ELEMENTS:",
   "settings_misc": "MISC:",
   "settings_show_preview": "Show Preview",
+  "settings_add_border": "Add Border",
+  "settings_padding_pct": "Padding %:",
   "settings_language": "Language:",
   "settings_font_size": "FONT SIZE:",
   "settings_bottom_text_pct": "Bottom Text %:",

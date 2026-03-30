@@ -43,6 +43,8 @@ BUILTIN_TRANSLATIONS = {
         "settings_stamp_elements": "STAMP ELEMENTS:",
         "settings_misc": "MISC:",
         "settings_show_preview": "Show Preview",
+        "settings_add_border": "Add Border",
+        "settings_padding_pct": "Padding %:",
         "settings_language": "Language:",
         "settings_font_size": "FONT SIZE:",
         "settings_bottom_text_pct": "Bottom Text %:",
@@ -679,6 +681,12 @@ def process_images(filepaths):
             "1:1": 1.0,
         }
         target_ratio = ratio_map.get(selected_ratio, 4 / 5)
+        ratio_suffix_map = {
+            "4:5": "_45",
+            "1.91:1": "_1191",
+            "1:1": "_11",
+        }
+        ratio_suffix = ratio_suffix_map.get(selected_ratio, "_45")
 
         if w / h > target_ratio:
             new_h = int(w / target_ratio)
@@ -867,12 +875,24 @@ def process_images(filepaths):
                 print(f"DEBUG: Drawing text at ({x}, {y}) - top-right of bottom padding")
                 draw.text((x, y), details_text, fill="black", font=font)
 
-        out_path = OUTPUT_DIR / file.name
+        if add_border_var.get():
+            border_x = max(1, int(round(new_img.width * (padding_percent.get() / 100.0))))
+            border_y = max(1, int(round(new_img.height * (padding_percent.get() / 100.0))))
+            bordered_img = Image.new(
+                "RGB",
+                (new_img.width + border_x * 2, new_img.height + border_y * 2),
+                (255, 255, 255),
+            )
+            bordered_img.paste(new_img, (border_x, border_y))
+            new_img = bordered_img
+
+        output_stem = f"{file.stem}{ratio_suffix}"
         
         # Add _Stamped suffix if details were added to the image
         if include_details and details_text:
-            # Insert _Stamped before the file extension
-            out_path = OUTPUT_DIR / f"{file.stem}_Stamped{file.suffix}"
+            output_stem = f"{output_stem}_Stamped"
+
+        out_path = OUTPUT_DIR / f"{output_stem}{file.suffix}"
         
         # Check if preview is enabled
         if show_preview.get():
@@ -1156,8 +1176,8 @@ root.minsize(750, 580)
 root.update_idletasks()
 screen_width = root.winfo_screenwidth()
 screen_height = root.winfo_screenheight()
-window_width = 1480
-window_height = 820
+window_width = 1680
+window_height = 920
 x = (screen_width - window_width) // 2
 y = (screen_height - window_height) // 2
 root.geometry(f"{window_width}x{window_height}+{x}+{y}")
@@ -1231,6 +1251,7 @@ path_refreshers = []
 
 # Misc settings
 show_preview = tk.BooleanVar(value=False)
+add_border_var = tk.BooleanVar(value=False)
 app_language = tk.StringVar(value="EN")
 root_dir_var = tk.StringVar(value="")
 ratio_var = tk.StringVar(value="4:5")
@@ -1238,6 +1259,7 @@ ratio_var = tk.StringVar(value="4:5")
 # Font size percentages (percentage of image dimension)
 font_size_bottom = tk.DoubleVar(value=3.0)   # For bottom text (percentage of final image height with bars)
 font_size_left = tk.DoubleVar(value=3.0)     # For left text (percentage of final image width with bars)
+padding_percent = tk.DoubleVar(value=3.0)    # White border padding on each side as percentage of image size
 
 # Settings persistence - save in user's home directory (writable location, no extra deps needed)
 SETTINGS_DIR = Path.home() / "AppData" / "Local" / "Aperture" if sys.platform == "win32" else Path.home() / ".config" / "Aperture"
@@ -1259,6 +1281,8 @@ def load_settings():
             # Load show preview
             if "show_preview" in settings:
                 show_preview.set(settings["show_preview"])
+            if "add_border" in settings:
+                add_border_var.set(settings["add_border"])
 
             # Load language
             if "app_language" in settings and settings["app_language"] in ("EN", "JP"):
@@ -1279,6 +1303,8 @@ def load_settings():
                 font_size_bottom.set(settings["font_size_bottom"])
             if "font_size_left" in settings:
                 font_size_left.set(settings["font_size_left"])
+            if "padding_percent" in settings:
+                padding_percent.set(settings["padding_percent"])
         except Exception as e:
             print(f"Error loading settings: {e}")
 
@@ -1288,11 +1314,13 @@ def save_settings():
         settings = {
             "selected_details": {key: var.get() for key, var in selected_details.items()},
             "show_preview": show_preview.get(),
+            "add_border": add_border_var.get(),
             "app_language": app_language.get(),
             "root_dir": root_dir_var.get(),
             "ratio": ratio_var.get(),
             "font_size_bottom": font_size_bottom.get(),
-            "font_size_left": font_size_left.get()
+            "font_size_left": font_size_left.get(),
+            "padding_percent": padding_percent.get()
         }
         
         with open(SETTINGS_FILE, 'w') as f:
@@ -1369,6 +1397,43 @@ def build_settings_panel(parent):
         selectcolor="#444444", activebackground="#1a1a1a", activeforeground="#ffd900"
     )
     preview_checkbox.pack(anchor="w", padx=20, pady=5)
+
+    add_border_checkbox = tk.Checkbutton(
+        scrollable_frame, text=tr("settings_add_border"), variable=add_border_var, font=FONT_NORMAL, bg="#1a1a1a", fg="#e6e6e6",
+        selectcolor="#444444", activebackground="#1a1a1a", activeforeground="#ffd900"
+    )
+    add_border_checkbox.pack(anchor="w", padx=20, pady=5)
+
+    padding_label_frame = tk.Frame(scrollable_frame, bg="#1a1a1a")
+    padding_label_frame.pack(fill="x", padx=20, pady=5)
+
+    padding_label = tk.Label(padding_label_frame, text=tr("settings_padding_pct"), font=FONT_NORMAL, bg="#1a1a1a", fg="#e6e6e6")
+    padding_label.pack(side="left")
+    padding_value_label = tk.Label(
+        padding_label_frame, text=f"{padding_percent.get():.1f}%", font=FONT_NORMAL, bg="#1a1a1a", fg="#ffd900", width=6
+    )
+    padding_value_label.pack(side="right")
+
+    def update_padding_label(*args):
+        padding_value_label.config(text=f"{padding_percent.get():.1f}%")
+
+    padding_percent.trace_add("write", update_padding_label)
+
+    padding_slider = tk.Scale(
+        scrollable_frame, from_=1, to=10, orient="horizontal", variable=padding_percent,
+        bg="#3a3a3a", fg="#ffd900", troughcolor="#1a1a1a", highlightthickness=0,
+        resolution=0.1, showvalue=0
+    )
+    padding_slider.pack(fill="x", padx=20, pady=5)
+
+    def update_padding_state(*args):
+        enabled = add_border_var.get()
+        padding_slider.config(state="normal" if enabled else "disabled")
+        padding_label.config(fg="#e6e6e6" if enabled else "#777777")
+        padding_value_label.config(fg="#ffd900" if enabled else "#777777")
+
+    add_border_var.trace_add("write", update_padding_state)
+    update_padding_state()
 
     root_row = tk.Frame(scrollable_frame, bg="#1a1a1a")
     root_row.pack(fill="x", padx=20, pady=6)
@@ -1467,6 +1532,8 @@ def build_settings_panel(parent):
             checkbox.config(text=tr(key))
         misc_label.config(text=tr("settings_misc"))
         preview_checkbox.config(text=tr("settings_show_preview"))
+        add_border_checkbox.config(text=tr("settings_add_border"))
+        padding_label.config(text=tr("settings_padding_pct"))
         language_label.config(text=tr("settings_language"))
         font_size_label.config(text=tr("settings_font_size"))
         bottom_text_label.config(text=tr("settings_bottom_text_pct"))
@@ -1639,7 +1706,7 @@ def build_explorer_panel(parent):
     limit_label.pack(side="left", padx=(0, 8))
     
     limit_var = tk.StringVar(value="10")
-    limit_dropdown = tk.OptionMenu(limit_frame, limit_var, "5", "10", "20", "50", "All",
+    limit_dropdown = tk.OptionMenu(limit_frame, limit_var, "10", "20", "40", "80", "All",
                                    command=lambda x: refresh_thumbnails())
     limit_dropdown.config(font=FONT_NORMAL, bg="#3a3a3a", fg="white", 
                          relief="ridge", bd=1, activebackground="#4a4a4a")
