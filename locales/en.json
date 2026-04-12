@@ -13,6 +13,7 @@
   "details_stamped": "Stamped",
   "status_waiting": "Waiting for files...",
   "status_processed_images": "Processed {count} image(s)",
+  "status_image_stitched": "Image stitched",
   "settings_stamp_elements": "STAMP ELEMENTS:",
   "settings_misc": "MISC:",
   "settings_show_preview": "Show Preview",

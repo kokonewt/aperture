@@ -40,6 +40,7 @@ BUILTIN_TRANSLATIONS = {
         "details_stamped": "Stamped",
         "status_waiting": "Waiting for files...",
         "status_processed_images": "Processed {count} image(s)",
+        "status_image_stitched": "Image stitched",
         "settings_stamp_elements": "STAMP ELEMENTS:",
         "settings_misc": "MISC:",
         "settings_show_preview": "Show Preview",
@@ -658,6 +659,25 @@ def show_preview_window(image, output_path, original_filename):
     preview.geometry("1300x1050")
 
 # --- Image border processing ---
+def get_ratio_settings():
+    """Return the currently selected ratio label, numeric ratio, and filename suffix."""
+    try:
+        selected_ratio = ratio_var.get()
+    except NameError:
+        selected_ratio = "4:5"
+
+    ratio_map = {
+        "4:5": 4 / 5,
+        "1.91:1": 1.91,
+        "1:1": 1.0,
+    }
+    ratio_suffix_map = {
+        "4:5": "_45",
+        "1.91:1": "_1191",
+        "1:1": "_11",
+    }
+    return selected_ratio, ratio_map.get(selected_ratio, 4 / 5), ratio_suffix_map.get(selected_ratio, "_45")
+
 def process_images(filepaths):
     if not require_root_dir():
         return
@@ -669,24 +689,7 @@ def process_images(filepaths):
 
         img = Image.open(file)
         w, h = img.size
-        # Respect the UI ratio selection.
-        try:
-            selected_ratio = ratio_var.get()
-        except NameError:
-            selected_ratio = "4:5"
-
-        ratio_map = {
-            "4:5": 4 / 5,
-            "1.91:1": 1.91,
-            "1:1": 1.0,
-        }
-        target_ratio = ratio_map.get(selected_ratio, 4 / 5)
-        ratio_suffix_map = {
-            "4:5": "_45",
-            "1.91:1": "_1191",
-            "1:1": "_11",
-        }
-        ratio_suffix = ratio_suffix_map.get(selected_ratio, "_45")
+        selected_ratio, target_ratio, ratio_suffix = get_ratio_settings()
 
         if w / h > target_ratio:
             new_h = int(w / target_ratio)
@@ -713,6 +716,8 @@ def process_images(filepaths):
         if include_details:
             print(f"DEBUG: Processing details for {file.name}")
             detail_font_file = get_effective_detail_font()
+            details_parts = []
+            all_details = {}
             
             # Check if custom title is provided
             custom_title = custom_title_var.get().strip()
@@ -726,35 +731,23 @@ def process_images(filepaths):
             
             print(f"DEBUG: Padding - horizontal: {h_padding}, vertical: {v_padding}, has_bottom_padding: {has_bottom_padding}")
             
-            # Determine what text to display
-            if has_bottom_padding and custom_title:
-                # Has bottom padding AND custom title: use title instead of details
-                details_text = custom_title
-                print(f"DEBUG: Using custom title: {details_text}")
-            else:
-                # Either no bottom padding OR no custom title: use normal details
-                all_details = get_photo_details(file)
-                
-                # Build details_text based on selected options
-                details_parts = []
-                for detail_name in ["ISO", "Shutter Speed", "F-stop", "Focal Length", "Date", "Time", "Camera Model"]:
-                    if selected_details[detail_name].get():
-                        value = all_details[detail_name]
-                        # Only ISO gets a label; others show just the value
-                        if detail_name == "ISO":
-                            details_parts.append(f"ISO: {value}")
-                        else:
-                            details_parts.append(value)
-                
-                # Use divider if enabled
-                divider = "  |  " if selected_details["Show Divider"].get() else "   "
-                details_text = divider.join(details_parts) if details_parts else ""
-                print(f"DEBUG: Details text: {details_text}")
-            
-            # Only add text if there's actually something to add
-            if details_text:
-                # Add text to image
-                draw = ImageDraw.Draw(new_img)
+            # Build stamp values and include title in the stamp flow.
+            all_details = get_photo_details(file)
+            for detail_name in ["ISO", "Shutter Speed", "F-stop", "Focal Length", "Date", "Time", "Camera Model"]:
+                if selected_details[detail_name].get():
+                    value = all_details[detail_name]
+                    if detail_name == "ISO":
+                        details_parts.append(f"ISO: {value}")
+                    else:
+                        details_parts.append(value)
+
+            divider = "  |  " if selected_details["Show Divider"].get() else "   "
+            details_text = divider.join(details_parts) if details_parts else ""
+
+            print(f"DEBUG: Details text: {details_text}")
+
+            # Draw context for measuring/rendering text
+            draw = ImageDraw.Draw(new_img)
             font = None
             try:
                 # Try to use selected detail font
@@ -770,7 +763,12 @@ def process_images(filepaths):
             print(f"DEBUG: Image dimensions - original: {w}x{h}, new: {new_w}x{new_h}")
             
             # Calculate font size based on settings (percentage of FINAL image dimension with white bars)
-            if has_bottom_padding:
+            if selected_ratio == "1:1":
+                # 1:1 mode always places text in a centered bottom strip.
+                percentage = font_size_bottom.get() / 100.0
+                font_size = max(10, int(new_h * percentage))
+                print(f"DEBUG: 1:1 mode - using {font_size_bottom.get():.1f}% of final height ({new_h}px) = {font_size}px")
+            elif has_bottom_padding:
                 # Bottom padding: text on bottom, use percentage of FINAL image height (includes white bars)
                 percentage = font_size_bottom.get() / 100.0
                 font_size = max(10, int(new_h * percentage))
@@ -801,7 +799,198 @@ def process_images(filepaths):
             bottom_padding = (new_h - h) // 2
             print(f"DEBUG: Side paddings - left: {left_padding}, bottom: {bottom_padding}")
 
-            if left_padding > bottom_padding:
+            if selected_ratio == "1:1":
+                print("DEBUG: 1:1 mode - centering text below image")
+                top_gap = max(6, int(font_size * 0.18))
+                bottom_gap = max(4, int(font_size * 0.10))
+                bottom_strip_height = text_height + top_gap + bottom_gap
+                available_image_height = max(1, new_h - bottom_strip_height)
+
+                # Resize image to ensure dedicated space for bottom text while keeping a square output.
+                scale = min(new_w / w, available_image_height / h)
+                scaled_w = max(1, int(round(w * scale)))
+                scaled_h = max(1, int(round(h * scale)))
+
+                if scaled_w != w or scaled_h != h:
+                    fitted_img = img.resize((scaled_w, scaled_h), Image.Resampling.LANCZOS)
+                else:
+                    fitted_img = img
+
+                new_img = Image.new("RGB", (new_w, new_h), (255, 255, 255))
+                img_x = (new_w - scaled_w) // 2
+                img_y = max(0, (available_image_height - scaled_h) // 2)
+                new_img.paste(fitted_img, (img_x, img_y))
+
+                draw = ImageDraw.Draw(new_img)
+                edge_inset = max(8, int(font_size * 0.25))
+
+                def measure_text(text_value):
+                    text_bbox = draw.textbbox((0, 0), text_value, font=font)
+                    return text_bbox[2] - text_bbox[0], text_bbox[3] - text_bbox[1]
+
+                # 1:1 details layout:
+                # Left  = ISO / Shutter / F-stop / Focal Length
+                # Right = Time / Camera Model / Date
+                intra_sep = " | " if selected_details["Show Divider"].get() else "   "
+                left_fields = ["ISO", "Shutter Speed", "F-stop", "Focal Length"]
+                right_fields = ["Time", "Camera Model", "Date"]
+
+                left_items = []
+                right_items = []
+                for field in left_fields:
+                    if selected_details[field].get():
+                        value = all_details.get(field, "")
+                        if field == "ISO":
+                            left_items.append(f"ISO: {value}")
+                        else:
+                            left_items.append(value)
+                for field in right_fields:
+                    if selected_details[field].get():
+                        value = all_details.get(field, "")
+                        right_items.append(value)
+
+                left_items = [v for v in left_items if v]
+                right_items = [v for v in right_items if v]
+                left_text = intra_sep.join(left_items)
+                right_text = intra_sep.join(right_items)
+                center_text = custom_title
+
+                # Reduce font size until left/center/right can coexist in the photo text area.
+                min_gap_px = max(12, int(font_size * 0.50))
+                max_text_area = max(10, scaled_w - edge_inset * 2)
+                while font_size > 10:
+                    left_w, left_h = measure_text(left_text) if left_text else (0, 0)
+                    center_w, center_h = measure_text(center_text) if center_text else (0, 0)
+                    right_w, right_h = measure_text(right_text) if right_text else (0, 0)
+
+                    active_count = sum(1 for t in (left_text, center_text, right_text) if t)
+                    needed = left_w + center_w + right_w + (max(0, active_count - 1) * min_gap_px)
+
+                    center_x = img_x + ((scaled_w - center_w) // 2) if center_text else 0
+                    left_x = img_x + edge_inset
+                    right_x = img_x + scaled_w - edge_inset - right_w
+
+                    no_overlap = True
+                    if left_text and center_text:
+                        no_overlap = no_overlap and (left_x + left_w + min_gap_px <= center_x)
+                    if center_text and right_text:
+                        no_overlap = no_overlap and (center_x + center_w + min_gap_px <= right_x)
+                    if left_text and right_text and not center_text:
+                        no_overlap = no_overlap and (left_x + left_w + min_gap_px <= right_x)
+
+                    if needed <= max_text_area and no_overlap:
+                        break
+
+                    font_size -= 1
+                    try:
+                        font_path = resource_path(f"resources/fonts/{detail_font_file}")
+                        font = ImageFont.truetype(font_path, font_size)
+                    except Exception:
+                        font = ImageFont.load_default()
+                    edge_inset = max(8, int(font_size * 0.25))
+                    min_gap_px = max(12, int(font_size * 0.50))
+                    max_text_area = max(10, scaled_w - edge_inset * 2)
+
+                left_w, left_h = measure_text(left_text) if left_text else (0, 0)
+                center_w, center_h = measure_text(center_text) if center_text else (0, 0)
+                right_w, right_h = measure_text(right_text) if right_text else (0, 0)
+                row_h = max(left_h, center_h, right_h, text_height)
+                y = min(new_h - row_h - bottom_gap, img_y + scaled_h + top_gap)
+
+                if left_text:
+                    left_x = img_x + edge_inset
+                    print(f"DEBUG: Drawing 1:1 left text at ({left_x}, {y})")
+                    draw.text((left_x, y), left_text, fill="black", font=font)
+                if center_text:
+                    center_x = img_x + ((scaled_w - center_w) // 2)
+                    print(f"DEBUG: Drawing 1:1 center title at ({center_x}, {y})")
+                    draw.text((center_x, y), center_text, fill="black", font=font)
+                if right_text:
+                    right_x = img_x + scaled_w - edge_inset - right_w
+                    print(f"DEBUG: Drawing 1:1 right text at ({right_x}, {y})")
+                    draw.text((right_x, y), right_text, fill="black", font=font)
+            elif selected_ratio in ("4:5", "1.91:1"):
+                print(f"DEBUG: {selected_ratio} mode - title left, stamps right")
+                edge_inset = max(8, int(font_size * 0.25))
+                top_gap = max(6, int(font_size * 0.16))
+                bottom_gap = max(4, int(font_size * 0.10))
+                title_text = custom_title
+                stamp_items = [item for item in details_parts if item]
+                right_text = divider.join(stamp_items) if stamp_items else ""
+
+                def measure_text(text_value):
+                    text_bbox = draw.textbbox((0, 0), text_value, font=font)
+                    return text_bbox[2] - text_bbox[0], text_bbox[3] - text_bbox[1]
+
+                while font_size > 10:
+                    title_w, title_h = measure_text(title_text) if title_text else (0, 0)
+                    right_w, right_h = measure_text(right_text) if right_text else (0, 0)
+
+                    row_h = max(text_height, title_h, right_h)
+                    strip_h = row_h + top_gap + bottom_gap
+                    avail_h = max(1, new_h - strip_h)
+
+                    scale = min(new_w / w, avail_h / h)
+                    scaled_w = max(1, int(round(w * scale)))
+                    scaled_h = max(1, int(round(h * scale)))
+                    img_x = (new_w - scaled_w) // 2
+
+                    line_left = img_x + edge_inset
+                    line_right = img_x + scaled_w - edge_inset
+                    title_gap = max(14, int(font_size * 0.55))
+
+                    needed = title_w + right_w
+                    if title_text and right_text:
+                        needed += title_gap
+
+                    available = max(0, line_right - line_left)
+                    if needed <= available:
+                        break
+
+                    font_size -= 1
+                    try:
+                        font_path = resource_path(f"resources/fonts/{detail_font_file}")
+                        font = ImageFont.truetype(font_path, font_size)
+                    except Exception:
+                        font = ImageFont.load_default()
+                    edge_inset = max(8, int(font_size * 0.25))
+                    top_gap = max(6, int(font_size * 0.16))
+                    bottom_gap = max(4, int(font_size * 0.10))
+
+                # Recompute final geometry using settled font size.
+                title_w, title_h = measure_text(title_text) if title_text else (0, 0)
+                right_w, right_h = measure_text(right_text) if right_text else (0, 0)
+                row_h = max(text_height, title_h, right_h)
+                strip_h = row_h + top_gap + bottom_gap
+                avail_h = max(1, new_h - strip_h)
+
+                scale = min(new_w / w, avail_h / h)
+                scaled_w = max(1, int(round(w * scale)))
+                scaled_h = max(1, int(round(h * scale)))
+                if scaled_w != w or scaled_h != h:
+                    fitted_img = img.resize((scaled_w, scaled_h), Image.Resampling.LANCZOS)
+                else:
+                    fitted_img = img
+
+                new_img = Image.new("RGB", (new_w, new_h), (255, 255, 255))
+                img_x = (new_w - scaled_w) // 2
+                img_y = max(0, (avail_h - scaled_h) // 2)
+                new_img.paste(fitted_img, (img_x, img_y))
+
+                draw = ImageDraw.Draw(new_img)
+                line_left = img_x + edge_inset
+                line_right = img_x + scaled_w - edge_inset
+                y = min(new_h - row_h - bottom_gap, img_y + scaled_h + top_gap)
+
+                if title_text:
+                    print(f"DEBUG: Drawing non-1:1 title at ({line_left}, {y})")
+                    draw.text((line_left, y), title_text, fill="black", font=font)
+
+                if right_text:
+                    right_x = line_right - right_w
+                    print(f"DEBUG: Drawing non-1:1 right stamps at ({right_x}, {y})")
+                    draw.text((right_x, y), right_text, fill="black", font=font)
+            elif left_padding > bottom_padding:
                 # Horizontal padding is larger: place text on left side, reading upwards
                 print(f"DEBUG: More horizontal padding - placing text on left side vertically")
                 # Create text image (width x height) then rotate.
@@ -920,7 +1109,7 @@ def drop_files(event):
 
 # --- Image stitching ---
 def process_stitch(filepaths):
-    """Combine multiple images vertically with padding to achieve 4:5 ratio."""
+    """Combine multiple images vertically with padding to achieve the selected ratio."""
     if not require_root_dir():
         return
     if len(filepaths) < 2:
@@ -951,10 +1140,9 @@ def process_stitch(filepaths):
         # First, get total image height without inter-image padding
         images_only_height = sum(img.height for img in resized_images)
         
-        # Create a test canvas to calculate required padding
-        target_ratio = 4 / 5  # width : height
-        
-        # Calculate what final dimensions should be to maintain 4:5 ratio
+        _, target_ratio, _ = get_ratio_settings()
+
+        # Calculate what final dimensions should be to maintain the selected ratio.
         if max_width / images_only_height > target_ratio:
             # Too wide, need vertical padding
             final_w = max_width
@@ -979,6 +1167,18 @@ def process_stitch(filepaths):
         for img in resized_images:
             final_img.paste(img, (h_offset, y_offset))
             y_offset += img.height + padding_per_gap
+
+        # Apply optional border in stitch mode as well (same behavior as ratio mode)
+        if add_border_var.get():
+            border_x = max(1, int(round(final_img.width * (padding_percent.get() / 100.0))))
+            border_y = max(1, int(round(final_img.height * (padding_percent.get() / 100.0))))
+            bordered_img = Image.new(
+                "RGB",
+                (final_img.width + border_x * 2, final_img.height + border_y * 2),
+                (255, 255, 255),
+            )
+            bordered_img.paste(final_img, (border_x, border_y))
+            final_img = bordered_img
         
         # Save with timestamp to distinguish from ratio-mode images
         import time
@@ -993,9 +1193,13 @@ def process_stitch(filepaths):
         
         highest_num = max(numbers) if numbers else 0
         out_path = OUTPUT_DIR / f"DSC_{highest_num}_Stacked.jpg"
-        final_img.save(out_path, "JPEG")
-        
-        status_label.config(text=f"Stitched {len(filepaths)} images successfully")
+
+        if show_preview.get():
+            show_preview_window(final_img, out_path, out_path.name)
+        else:
+            final_img.save(out_path, "JPEG")
+
+        status_label.config(text=tr("status_image_stitched"))
     except Exception as e:
         messagebox.showerror("Stitch Error", f"Error stitching images: {e}")
         status_label.config(text="Error: Stitching failed")
@@ -1705,8 +1909,8 @@ def build_explorer_panel(parent):
                            font=FONT_NORMAL, fg="#ffd900", bg="#1a1a1a")
     limit_label.pack(side="left", padx=(0, 8))
     
-    limit_var = tk.StringVar(value="10")
-    limit_dropdown = tk.OptionMenu(limit_frame, limit_var, "10", "20", "40", "80", "All",
+    limit_var = tk.StringVar(value="30")
+    limit_dropdown = tk.OptionMenu(limit_frame, limit_var, "30", "50", "70", "90", "All",
                                    command=lambda x: refresh_thumbnails())
     limit_dropdown.config(font=FONT_NORMAL, bg="#3a3a3a", fg="white", 
                          relief="ridge", bd=1, activebackground="#4a4a4a")
@@ -1760,6 +1964,7 @@ def build_explorer_panel(parent):
     image_file_paths = []
     selected_indices = set()
     thumbnail_states = {}
+    last_clicked_index = None
     
     def update_selection_label():
         """Update the selection counter label."""
@@ -1794,7 +1999,9 @@ def build_explorer_panel(parent):
 
     def clear_selection():
         """Clear explorer selection and reset thumbnail highlight state."""
+        nonlocal last_clicked_index
         selected_indices.clear()
+        last_clicked_index = None
         for state in thumbnail_states.values():
             state["selected"] = False
             apply_thumbnail_style(state)
@@ -1868,14 +2075,31 @@ def build_explorer_panel(parent):
         }
         thumbnail_states[idx] = state
         
-        # Click handler for selection
-        def on_click(e):
-            state["selected"] = not state["selected"]
-            if state["selected"]:
-                selected_indices.add(idx)
+        def set_thumbnail_selected(index, is_selected):
+            thumb_state = thumbnail_states.get(index)
+            if not thumb_state:
+                return
+            thumb_state["selected"] = is_selected
+            if is_selected:
+                selected_indices.add(index)
             else:
-                selected_indices.discard(idx)
-            apply_thumbnail_style(state)
+                selected_indices.discard(index)
+            apply_thumbnail_style(thumb_state)
+
+        # Click handler for selection (supports shift-click range select)
+        def on_click(e):
+            nonlocal last_clicked_index
+            is_shift_click = bool(e.state & 0x0001)
+
+            if is_shift_click:
+                anchor = last_clicked_index if last_clicked_index is not None else idx
+                start, end = sorted((anchor, idx))
+                for i in range(start, end + 1):
+                    set_thumbnail_selected(i, True)
+            else:
+                set_thumbnail_selected(idx, not state["selected"])
+
+            last_clicked_index = idx
             update_selection_label()
         
         # Hover effect
@@ -1969,7 +2193,10 @@ def build_explorer_panel(parent):
         drop_files(fake_event)
         
         # Keep selection active so the user can quickly reprocess the same set.
-        status_label.config(text=tr("status_processed_images").format(count=len(selected_files)))
+        if mode_var.get():
+            status_label.config(text=tr("status_image_stitched"))
+        else:
+            status_label.config(text=tr("status_processed_images").format(count=len(selected_files)))
         update_selection_label()
     
     # --- Batch processing buttons ---
