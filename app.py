@@ -669,11 +669,13 @@ def get_ratio_settings():
     ratio_map = {
         "4:5": 4 / 5,
         "1.91:1": 1.91,
+        "16:9": 16 / 9,
         "1:1": 1.0,
     }
     ratio_suffix_map = {
         "4:5": "_45",
         "1.91:1": "_1191",
+        "16:9": "_169",
         "1:1": "_11",
     }
     return selected_ratio, ratio_map.get(selected_ratio, 4 / 5), ratio_suffix_map.get(selected_ratio, "_45")
@@ -763,11 +765,11 @@ def process_images(filepaths):
             print(f"DEBUG: Image dimensions - original: {w}x{h}, new: {new_w}x{new_h}")
             
             # Calculate font size based on settings (percentage of FINAL image dimension with white bars)
-            if selected_ratio == "1:1":
-                # 1:1 mode always places text in a centered bottom strip.
+            if selected_ratio in ("1:1", "16:9"):
+                # 1:1 and 16:9 modes always place text in a centered bottom strip.
                 percentage = font_size_bottom.get() / 100.0
                 font_size = max(10, int(new_h * percentage))
-                print(f"DEBUG: 1:1 mode - using {font_size_bottom.get():.1f}% of final height ({new_h}px) = {font_size}px")
+                print(f"DEBUG: {selected_ratio} mode - using {font_size_bottom.get():.1f}% of final height ({new_h}px) = {font_size}px")
             elif has_bottom_padding:
                 # Bottom padding: text on bottom, use percentage of FINAL image height (includes white bars)
                 percentage = font_size_bottom.get() / 100.0
@@ -799,8 +801,8 @@ def process_images(filepaths):
             bottom_padding = (new_h - h) // 2
             print(f"DEBUG: Side paddings - left: {left_padding}, bottom: {bottom_padding}")
 
-            if selected_ratio == "1:1":
-                print("DEBUG: 1:1 mode - centering text below image")
+            if selected_ratio in ("1:1", "16:9"):
+                print(f"DEBUG: {selected_ratio} mode - centering text below image")
                 top_gap = max(6, int(font_size * 0.18))
                 bottom_gap = max(4, int(font_size * 0.10))
                 bottom_strip_height = text_height + top_gap + bottom_gap
@@ -1497,7 +1499,7 @@ def load_settings():
                 root_dir_var.set(settings["root_dir"])
 
             # Load ratio choice
-            if settings.get("ratio") in ("4:5", "1.91:1", "1:1"):
+            if settings.get("ratio") in ("4:5", "1.91:1", "16:9", "1:1"):
                 ratio_var.set(settings["ratio"])
             elif "wide_ratio" in settings:
                 ratio_var.set("1.91:1" if settings["wide_ratio"] else "4:5")
@@ -2269,7 +2271,7 @@ ratio_row.grid(row=0, column=0, padx=12, pady=6)
 ratio_label = tk.Label(ratio_row, text=tr("title_ratio"), font=FONT_LARGE, bg="#1a1a1a", fg="#e6e6e6")
 ratio_label.pack(side="left", padx=(6, 10))
 
-ratio_dropdown = tk.OptionMenu(ratio_row, ratio_var, "4:5", "1.91:1", "1:1", command=lambda *_: save_settings())
+ratio_dropdown = tk.OptionMenu(ratio_row, ratio_var, "4:5", "1.91:1", "16:9", "1:1", command=lambda *_: save_settings())
 ratio_dropdown.config(
     font=FONT_NORMAL, bg="#3a3a3a", fg="white", relief="ridge", bd=1, activebackground="#4a4a4a",
     activeforeground="white", highlightthickness=0, width=8
