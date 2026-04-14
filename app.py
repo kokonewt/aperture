@@ -750,6 +750,7 @@ def process_images(filepaths):
 
             # Draw context for measuring/rendering text
             draw = ImageDraw.Draw(new_img)
+            draw_commands = []
             font = None
             try:
                 # Try to use selected detail font
@@ -901,16 +902,16 @@ def process_images(filepaths):
 
                 if left_text:
                     left_x = img_x + edge_inset
-                    print(f"DEBUG: Drawing 1:1 left text at ({left_x}, {y})")
-                    draw.text((left_x, y), left_text, fill="black", font=font)
+                    print(f"DEBUG: Scheduling 1:1 left text at ({left_x}, {y})")
+                    draw_commands.append(("text", left_text, (left_x, y), font))
                 if center_text:
                     center_x = img_x + ((scaled_w - center_w) // 2)
-                    print(f"DEBUG: Drawing 1:1 center title at ({center_x}, {y})")
-                    draw.text((center_x, y), center_text, fill="black", font=font)
+                    print(f"DEBUG: Scheduling 1:1 center title at ({center_x}, {y})")
+                    draw_commands.append(("text", center_text, (center_x, y), font))
                 if right_text:
                     right_x = img_x + scaled_w - edge_inset - right_w
-                    print(f"DEBUG: Drawing 1:1 right text at ({right_x}, {y})")
-                    draw.text((right_x, y), right_text, fill="black", font=font)
+                    print(f"DEBUG: Scheduling 1:1 right text at ({right_x}, {y})")
+                    draw_commands.append(("text", right_text, (right_x, y), font))
             elif selected_ratio in ("4:5", "1.91:1"):
                 print(f"DEBUG: {selected_ratio} mode - title left, stamps right")
                 edge_inset = max(8, int(font_size * 0.25))
@@ -985,13 +986,13 @@ def process_images(filepaths):
                 y = min(new_h - row_h - bottom_gap, img_y + scaled_h + top_gap)
 
                 if title_text:
-                    print(f"DEBUG: Drawing non-1:1 title at ({line_left}, {y})")
-                    draw.text((line_left, y), title_text, fill="black", font=font)
+                    print(f"DEBUG: Scheduling non-1:1 title at ({line_left}, {y})")
+                    draw_commands.append(("text", title_text, (line_left, y), font))
 
                 if right_text:
                     right_x = line_right - right_w
-                    print(f"DEBUG: Drawing non-1:1 right stamps at ({right_x}, {y})")
-                    draw.text((right_x, y), right_text, fill="black", font=font)
+                    print(f"DEBUG: Scheduling non-1:1 right stamps at ({right_x}, {y})")
+                    draw_commands.append(("text", right_text, (right_x, y), font))
             elif left_padding > bottom_padding:
                 # Horizontal padding is larger: place text on left side, reading upwards
                 print(f"DEBUG: More horizontal padding - placing text on left side vertically")
@@ -1045,8 +1046,8 @@ def process_images(filepaths):
                 left_x = max(5, (left_padding - text_img_rotated.width) // 2)
                 left_y = (new_h - text_img_rotated.height) // 2
 
-                print(f"DEBUG: Pasting rotated text at ({left_x}, {left_y}) size {text_img_rotated.size} after {attempt} attempts")
-                new_img.paste(text_img_rotated, (left_x, left_y), text_img_rotated)
+                print(f"DEBUG: Scheduling rotated text at ({left_x}, {left_y}) size {text_img_rotated.size} after {attempt} attempts")
+                draw_commands.append(("image", text_img_rotated, (left_x, left_y), text_img_rotated))
             else:
                 # Vertical padding is larger: place text in top-right of the bottom padding
                 print(f"DEBUG: More vertical padding - placing text in top-right of bottom padding")
@@ -1063,8 +1064,8 @@ def process_images(filepaths):
                 x = new_w - text_width - margin  # Right side with margin
                 y = bottom_padding_top + margin  # Top of padding with margin
                 
-                print(f"DEBUG: Drawing text at ({x}, {y}) - top-right of bottom padding")
-                draw.text((x, y), details_text, fill="black", font=font)
+                print(f"DEBUG: Scheduling text at ({x}, {y}) - top-right of bottom padding")
+                draw_commands.append(("text", details_text, (x, y), font))
 
         if add_border_var.get():
             border_x = max(1, int(round(new_img.width * (padding_percent.get() / 100.0))))
@@ -1076,6 +1077,19 @@ def process_images(filepaths):
             )
             bordered_img.paste(new_img, (border_x, border_y))
             new_img = bordered_img
+            draw = ImageDraw.Draw(new_img)
+            offset_x, offset_y = border_x, border_y
+        else:
+            draw = ImageDraw.Draw(new_img)
+            offset_x, offset_y = 0, 0
+
+        for cmd in draw_commands:
+            if cmd[0] == "text":
+                _, text, (x, y), font_obj = cmd
+                draw.text((x + offset_x, y + offset_y), text, fill="black", font=font_obj)
+            elif cmd[0] == "image":
+                _, img_obj, (x, y), mask = cmd
+                new_img.paste(img_obj, (x + offset_x, y + offset_y), mask)
 
         output_stem = f"{file.stem}{ratio_suffix}"
         
