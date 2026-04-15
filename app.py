@@ -45,6 +45,7 @@ BUILTIN_TRANSLATIONS = {
         "settings_misc": "MISC:",
         "settings_show_preview": "Show Preview",
         "settings_add_border": "Add Border",
+        "settings_compress": "Compress Image",
         "settings_padding_pct": "Padding %:",
         "settings_language": "Language:",
         "settings_font_size": "FONT SIZE:",
@@ -86,6 +87,7 @@ BUILTIN_TRANSLATIONS = {
         "settings_stamp_elements": "詳細項目:",
         "settings_misc": "その他:",
         "settings_show_preview": "処理後のプレビューを表示",
+        "settings_compress": "短辺を1080pxに圧縮",
         "settings_language": "言語:",
         "settings_font_size": "フォントサイズ:",
         "settings_bottom_text_pct": "下部テキスト %:",
@@ -672,6 +674,7 @@ def get_ratio_settings():
         "16:9": 16 / 9,
         "1:1": 1.0,
     }
+
     ratio_suffix_map = {
         "4:5": "_45",
         "1.91:1": "_1191",
@@ -679,6 +682,26 @@ def get_ratio_settings():
         "1:1": "_11",
     }
     return selected_ratio, ratio_map.get(selected_ratio, 4 / 5), ratio_suffix_map.get(selected_ratio, "_45")
+
+
+def compress_short_side(image, target_short_side=1080):
+    """Resize image so the short side becomes target_short_side, preserving aspect ratio."""
+    if not compress_var.get():
+        return image
+
+    width, height = image.size
+    short_side = min(width, height)
+    if short_side <= target_short_side:
+        return image
+
+    if width < height:
+        new_width = target_short_side
+        new_height = max(1, int(round(height * (target_short_side / width))))
+    else:
+        new_height = target_short_side
+        new_width = max(1, int(round(width * (target_short_side / height))))
+
+    return image.resize((new_width, new_height), Image.Resampling.LANCZOS)
 
 def process_images(filepaths):
     if not require_root_dir():
@@ -705,6 +728,8 @@ def process_images(filepaths):
         new_img.paste(img, offset)
 
         # Add photo details if enabled
+        draw_commands = []
+        details_text = ""
         try:
             include_details = details_var.get()
             print(f"DEBUG: details_var.get() = {include_details}")
@@ -1097,6 +1122,10 @@ def process_images(filepaths):
         if include_details and details_text:
             output_stem = f"{output_stem}_Stamped"
 
+        if compress_var.get():
+            new_img = compress_short_side(new_img)
+            output_stem = f"{output_stem}_cmp"
+
         out_path = OUTPUT_DIR / f"{output_stem}{file.suffix}"
         
         # Check if preview is enabled
@@ -1195,7 +1224,10 @@ def process_stitch(filepaths):
             )
             bordered_img.paste(final_img, (border_x, border_y))
             final_img = bordered_img
-        
+
+        if compress_var.get():
+            final_img = compress_short_side(final_img)
+
         # Save with timestamp to distinguish from ratio-mode images
         import time
         import re
@@ -1208,7 +1240,10 @@ def process_stitch(filepaths):
                 numbers.append(int(match.group(1)))
         
         highest_num = max(numbers) if numbers else 0
-        out_path = OUTPUT_DIR / f"DSC_{highest_num}_Stacked.jpg"
+        output_name = f"DSC_{highest_num}_Stacked"
+        if compress_var.get():
+            output_name = f"{output_name}_cmp"
+        out_path = OUTPUT_DIR / f"{output_name}.jpg"
 
         if show_preview.get():
             show_preview_window(final_img, out_path, out_path.name)
@@ -1472,6 +1507,7 @@ path_refreshers = []
 # Misc settings
 show_preview = tk.BooleanVar(value=False)
 add_border_var = tk.BooleanVar(value=False)
+compress_var = tk.BooleanVar(value=False)
 app_language = tk.StringVar(value="EN")
 root_dir_var = tk.StringVar(value="")
 ratio_var = tk.StringVar(value="4:5")
@@ -1503,6 +1539,8 @@ def load_settings():
                 show_preview.set(settings["show_preview"])
             if "add_border" in settings:
                 add_border_var.set(settings["add_border"])
+            if "compress" in settings:
+                compress_var.set(settings["compress"])
 
             # Load language
             if "app_language" in settings and settings["app_language"] in ("EN", "JP"):
@@ -1535,6 +1573,7 @@ def save_settings():
             "selected_details": {key: var.get() for key, var in selected_details.items()},
             "show_preview": show_preview.get(),
             "add_border": add_border_var.get(),
+            "compress": compress_var.get(),
             "app_language": app_language.get(),
             "root_dir": root_dir_var.get(),
             "ratio": ratio_var.get(),
@@ -1623,6 +1662,12 @@ def build_settings_panel(parent):
         selectcolor="#444444", activebackground="#1a1a1a", activeforeground="#ffd900"
     )
     add_border_checkbox.pack(anchor="w", padx=20, pady=5)
+
+    compress_checkbox = tk.Checkbutton(
+        scrollable_frame, text=tr("settings_compress"), variable=compress_var, font=FONT_NORMAL, bg="#1a1a1a", fg="#e6e6e6",
+        selectcolor="#444444", activebackground="#1a1a1a", activeforeground="#ffd900"
+    )
+    compress_checkbox.pack(anchor="w", padx=20, pady=5)
 
     padding_label_frame = tk.Frame(scrollable_frame, bg="#1a1a1a")
     padding_label_frame.pack(fill="x", padx=20, pady=5)
@@ -1753,6 +1798,7 @@ def build_settings_panel(parent):
         misc_label.config(text=tr("settings_misc"))
         preview_checkbox.config(text=tr("settings_show_preview"))
         add_border_checkbox.config(text=tr("settings_add_border"))
+        compress_checkbox.config(text=tr("settings_compress"))
         padding_label.config(text=tr("settings_padding_pct"))
         language_label.config(text=tr("settings_language"))
         font_size_label.config(text=tr("settings_font_size"))
