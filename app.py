@@ -1141,11 +1141,13 @@ def process_images(filepaths):
 
 def drop_files(event):
     raw = event.data
-    if raw.startswith("{"):
+    files = []
+
+    if raw.startswith("{") and raw.endswith("}"):
         files = [f.strip("{}") for f in raw.split("} {")]
     else:
-        files = [raw]
-    
+        files = [f for f in raw.split() if f]
+
     # Route to appropriate handler based on mode
     if mode_var.get():  # Stitch mode
         process_stitch(files)
