@@ -1153,14 +1153,25 @@ def process_images(filepaths):
     else:
         status_label.config(text=f"Processed {len(filepaths)} images")
 
-def drop_files(event):
-    raw = event.data
-    files = []
+def parse_drop_files(raw):
+    """Return file paths from tkinterdnd's Tcl list format."""
+    raw = str(raw).strip()
+    if not raw:
+        return []
 
-    if raw.startswith("{") and raw.endswith("}"):
-        files = [f.strip("{}") for f in raw.split("} {")]
-    else:
-        files = [f for f in raw.split() if f]
+    if Path(raw).exists():
+        return [raw]
+
+    try:
+        return [f for f in root.tk.splitlist(raw) if f]
+    except tk.TclError:
+        if raw.startswith("{") and raw.endswith("}"):
+            return [f.strip("{}") for f in raw.split("} {")]
+        return [f for f in raw.split() if f]
+
+
+def drop_files(event):
+    files = parse_drop_files(event.data)
 
     # Route to appropriate handler based on mode
     if mode_var.get():  # Stitch mode
@@ -2262,10 +2273,7 @@ def build_explorer_panel(parent):
         # Format: {path1} {path2} {path3} for multiple files
         class FakeEvent:
             def __init__(self, filepaths):
-                if len(filepaths) == 1:
-                    self.data = filepaths[0]
-                else:
-                    self.data = " ".join([f"{{{fp}}}" for fp in filepaths])
+                self.data = " ".join([f"{{{fp}}}" for fp in filepaths])
         
         fake_event = FakeEvent(selected_files)
         drop_files(fake_event)
