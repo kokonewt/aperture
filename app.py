@@ -7,6 +7,8 @@ from pathlib import Path
 import shutil
 import sys
 import os
+import re
+from fractions import Fraction
 from datetime import datetime
 import json
 import threading
@@ -42,6 +44,7 @@ BUILTIN_TRANSLATIONS = {
     "EN": {
         "title_ratio": "RATIO",
         "title_stitch": "STITCH",
+        "title_edit": "EDIT",
         "drop_hint": "Drag & Drop JPG Files Here",
         "custom_title": "Custom Title:",
         "clear": "Clear",
@@ -50,11 +53,16 @@ BUILTIN_TRANSLATIONS = {
         "btn_move_nefs": "Move NEFs",
         "mode_ratio": "Ratio",
         "mode_stitch": "Stitch",
+        "mode_edit": "Edit",
         "details_clean": "Clean",
         "details_stamped": "Stamped",
         "status_waiting": "Waiting for files...",
         "status_processed_images": "Processed {count} image(s)",
         "status_image_stitched": "Image stitched",
+        "status_metadata_loaded": "Loaded {count} image(s) for metadata editing",
+        "status_metadata_saved": "Metadata saved for {count} image(s)",
+        "status_metadata_no_images": "No images loaded",
+        "status_metadata_no_selection": "Select an image first",
         "settings_stamp_elements": "STAMP ELEMENTS:",
         "settings_misc": "MISC:",
         "settings_show_preview": "Show Preview",
@@ -81,7 +89,24 @@ BUILTIN_TRANSLATIONS = {
         "explorer_selected_prefix": "Selected",
         "explorer_process_selected": "Process Selected",
         "warn_no_selection_title": "No Selection",
-        "warn_no_selection_msg": "Please select images to process"
+        "warn_no_selection_msg": "Please select images to process",
+        "metadata_title": "Image Metadata",
+        "metadata_browse": "Browse Images",
+        "metadata_apply_selected": "Apply Selected",
+        "metadata_apply_all": "Apply All",
+        "metadata_file_list": "Files",
+        "metadata_hint": "Select an image to edit its metadata",
+        "metadata_model": "Camera Model",
+        "metadata_date": "Date",
+        "metadata_time": "Time",
+        "metadata_iso": "ISO",
+        "metadata_shutter": "Shutter Speed",
+        "metadata_fstop": "F-stop",
+        "metadata_focal": "Focal Length",
+        "metadata_latitude": "Latitude",
+        "metadata_longitude": "Longitude",
+        "metadata_altitude": "Altitude",
+        "metadata_category": "Category Tag"
     },
     "JP": {
         "title_ratio": "白枠",
@@ -464,6 +489,59 @@ def require_root_dir():
     messagebox.showwarning("Root Folder Required", "Please select your DCIM root folder to continue.")
     return False
 
+def decode_xp_text(value):
+    """Decode Windows XP EXIF string fields such as XPKeywords."""
+    if not value:
+        return ""
+    try:
+        if isinstance(value, tuple):
+            value = bytes(value)
+        if isinstance(value, bytes):
+            return value.decode("utf-16le", errors="ignore").strip("\x00").strip()
+    except Exception:
+        pass
+    return str(value).strip("\x00").strip()
+
+
+def encode_xp_text(value):
+    text = str(value or "").strip()
+    if not text:
+        return b""
+    return (text + "\x00").encode("utf-16le", errors="ignore")
+
+
+def gps_to_decimal(value, ref):
+    """Convert EXIF GPS DMS rationals to signed decimal degrees."""
+    if not value or len(value) != 3:
+        return None
+    try:
+        degrees = value[0][0] / value[0][1]
+        minutes = value[1][0] / value[1][1]
+        seconds = value[2][0] / value[2][1]
+        decimal = degrees + (minutes / 60.0) + (seconds / 3600.0)
+        if isinstance(ref, bytes):
+            ref = ref.decode("ascii", errors="ignore")
+        if str(ref).upper() in ("S", "W"):
+            decimal *= -1
+        return decimal
+    except Exception:
+        return None
+
+
+def decimal_to_gps(value):
+    """Convert decimal degrees to EXIF GPS DMS rationals."""
+    decimal = abs(float(value))
+    degrees = int(decimal)
+    minutes_float = (decimal - degrees) * 60
+    minutes = int(minutes_float)
+    seconds = (minutes_float - minutes) * 60
+    seconds_fraction = Fraction(seconds).limit_denominator(1000000)
+    return (
+        (degrees, 1),
+        (minutes, 1),
+        (seconds_fraction.numerator, seconds_fraction.denominator),
+    )
+
 # --- EXIF data extraction ---
 def get_photo_details(filepath):
     """Extract all EXIF metadata: ISO, Shutter Speed, F-stop, Focal Length, Date, Time, Camera Model."""
@@ -474,7 +552,11 @@ def get_photo_details(filepath):
         "Focal Length": "N/A",
         "Date": "N/A",
         "Time": "N/A",
-        "Camera Model": "N/A"
+        "Camera Model": "N/A",
+        "Latitude": "N/A",
+        "Longitude": "N/A",
+        "Altitude": "N/A",
+        "Category": "N/A"
     }
     
     try:
@@ -546,6 +628,31 @@ def get_photo_details(filepath):
                         print(f"DEBUG EXIF: Found Date: {details['Date']}, Time: {details['Time']}")
                     except Exception as e:
                         print(f"DEBUG EXIF: Could not parse datetime: {e}")
+
+            if "GPS" in exif_dict:
+                gps_ifd = exif_dict["GPS"]
+                lat = gps_to_decimal(
+                    gps_ifd.get(piexif.GPSIFD.GPSLatitude),
+                    gps_ifd.get(piexif.GPSIFD.GPSLatitudeRef)
+                )
+                lon = gps_to_decimal(
+                    gps_ifd.get(piexif.GPSIFD.GPSLongitude),
+                    gps_ifd.get(piexif.GPSIFD.GPSLongitudeRef)
+                )
+                if lat is not None:
+                    details["Latitude"] = f"{lat:.6f}"
+                if lon is not None:
+                    details["Longitude"] = f"{lon:.6f}"
+                altitude = gps_ifd.get(piexif.GPSIFD.GPSAltitude)
+                if isinstance(altitude, tuple) and len(altitude) == 2 and altitude[1]:
+                    altitude_value = altitude[0] / altitude[1]
+                    if gps_ifd.get(piexif.GPSIFD.GPSAltitudeRef) == 1:
+                        altitude_value *= -1
+                    details["Altitude"] = f"{altitude_value:.1f}"
+
+            category_value = decode_xp_text(zeroth_ifd.get(piexif.ImageIFD.XPKeywords, b"")) if "0th" in exif_dict else ""
+            if category_value:
+                details["Category"] = category_value
             
             print(f"DEBUG EXIF: Final result (piexif): {details}")
             return details
@@ -614,6 +721,28 @@ def get_photo_details(filepath):
             if isinstance(model, bytes):
                 model = model.decode('utf-8', errors='ignore').strip('\x00')
             details["Camera Model"] = str(model)
+
+        if 40094 in exif:
+            category_value = decode_xp_text(exif[40094])
+            if category_value:
+                details["Category"] = category_value
+
+        try:
+            gps_ifd = exif.get_ifd(34853)
+            lat = gps_to_decimal(gps_ifd.get(2), gps_ifd.get(1))
+            lon = gps_to_decimal(gps_ifd.get(4), gps_ifd.get(3))
+            if lat is not None:
+                details["Latitude"] = f"{lat:.6f}"
+            if lon is not None:
+                details["Longitude"] = f"{lon:.6f}"
+            altitude = gps_ifd.get(6)
+            if isinstance(altitude, tuple) and len(altitude) == 2 and altitude[1]:
+                altitude_value = altitude[0] / altitude[1]
+                if gps_ifd.get(5) == 1:
+                    altitude_value *= -1
+                details["Altitude"] = f"{altitude_value:.1f}"
+        except Exception as e:
+            print(f"DEBUG EXIF: Could not access GPS IFD: {e}")
         
         print(f"DEBUG EXIF: Final result (PIL): {details}")
         return details
@@ -625,7 +754,7 @@ def get_photo_details(filepath):
         return details
 
 # --- Preview Window ---
-def show_preview_window(image, output_path, original_filename):
+def show_preview_window(image, output_path, original_filename, source_path=None):
     """Display a preview window for the processed image with Save/Decline buttons."""
     preview = tk.Toplevel(root)
     preview.title(f"Preview - {original_filename}")
@@ -648,7 +777,7 @@ def show_preview_window(image, output_path, original_filename):
     result = {"save": False}
     
     def on_save():
-        image.save(output_path, "JPEG")
+        save_jpeg_with_metadata(image, output_path, source_path)
         result["save"] = True
         preview.destroy()
         status_label.config(text="Image saved!")
@@ -716,6 +845,192 @@ def compress_short_side(image, target_short_side=1080):
         new_width = max(1, int(round(width * (target_short_side / height))))
 
     return image.resize((new_width, new_height), Image.Resampling.LANCZOS)
+
+def _coerce_exif_bytes(exif_data, output_size=None):
+    """Preserve source EXIF while updating output dimensions when possible."""
+    if not exif_data:
+        return None
+
+    try:
+        import piexif
+        exif_dict = piexif.load(exif_data)
+        if output_size:
+            width, height = output_size
+            exif_dict.setdefault("0th", {})
+            exif_dict.setdefault("Exif", {})
+            exif_dict["0th"][piexif.ImageIFD.ImageWidth] = width
+            exif_dict["0th"][piexif.ImageIFD.ImageLength] = height
+            exif_dict["Exif"][piexif.ExifIFD.PixelXDimension] = width
+            exif_dict["Exif"][piexif.ExifIFD.PixelYDimension] = height
+        return piexif.dump(exif_dict)
+    except Exception as e:
+        print(f"Metadata EXIF copy fallback: {e}")
+        return exif_data
+
+
+def get_output_metadata(source_path, output_size=None):
+    """Return save kwargs that copy metadata from a source image."""
+    if not source_path:
+        return {}
+
+    metadata = {}
+    try:
+        with Image.open(source_path) as source:
+            exif_data = source.info.get("exif")
+            exif_data = _coerce_exif_bytes(exif_data, output_size=output_size)
+            if exif_data:
+                metadata["exif"] = exif_data
+
+            for key in ("icc_profile", "dpi", "comment", "xmp"):
+                value = source.info.get(key)
+                if value:
+                    metadata[key] = value
+    except Exception as e:
+        print(f"Metadata copy error for {source_path}: {e}")
+
+    return metadata
+
+
+def save_jpeg_with_metadata(image, output_path, source_path=None):
+    """Save a JPEG output while carrying over metadata from the source image."""
+    output_image = image.convert("RGB") if image.mode != "RGB" else image
+    save_kwargs = get_output_metadata(source_path, output_size=output_image.size)
+    output_image.save(output_path, "JPEG", **save_kwargs)
+
+
+def parse_metadata_rational(value):
+    """Parse user-friendly rational metadata values such as 1/250, f/2.8, or 50mm."""
+    text = str(value or "").strip()
+    if not text or text.upper() == "N/A":
+        return None
+
+    text = text.lower()
+    text = text.replace("seconds", "").replace("second", "").replace("sec", "")
+    text = text.replace("mm", "").replace("f/", "").replace("f", "").replace("s", "")
+    text = text.strip()
+
+    try:
+        if "/" in text:
+            number = Fraction(text)
+        else:
+            number = Fraction(float(text)).limit_denominator(1000000)
+        return (number.numerator, number.denominator)
+    except Exception:
+        return None
+
+
+def normalize_metadata_datetime(date_text, time_text):
+    date_text = str(date_text or "").strip()
+    time_text = str(time_text or "").strip()
+    if not date_text or date_text.upper() == "N/A":
+        return None
+    if not time_text or time_text.upper() == "N/A":
+        time_text = "00:00:00"
+    if re.fullmatch(r"\d{1,2}:\d{2}", time_text):
+        time_text = f"{time_text}:00"
+
+    date_text = date_text.replace("-", ":").replace("/", ":")
+    if re.fullmatch(r"\d{8}", date_text):
+        date_text = f"{date_text[0:4]}:{date_text[4:6]}:{date_text[6:8]}"
+    if re.fullmatch(r"\d{4}:\d{2}:\d{2}", date_text):
+        return f"{date_text} {time_text}"
+    return None
+
+
+def write_image_metadata(image_path, values):
+    """Edit common JPEG EXIF fields in-place while preserving untouched metadata."""
+    path = Path(image_path)
+    if path.suffix.lower() not in (".jpg", ".jpeg"):
+        raise ValueError("Metadata editing currently supports JPG/JPEG files.")
+
+    import piexif
+
+    try:
+        exif_dict = piexif.load(str(path))
+    except Exception:
+        exif_dict = {"0th": {}, "Exif": {}, "GPS": {}, "1st": {}, "thumbnail": None}
+
+    zeroth = exif_dict.setdefault("0th", {})
+    exif = exif_dict.setdefault("Exif", {})
+    gps = exif_dict.setdefault("GPS", {})
+
+    def set_or_remove(ifd, tag, raw_value, converter=lambda x: x):
+        text = str(raw_value or "").strip()
+        if not text or text.upper() == "N/A":
+            ifd.pop(tag, None)
+            return
+        ifd[tag] = converter(text)
+
+    set_or_remove(zeroth, piexif.ImageIFD.Model, values.get("Camera Model"), lambda x: x.encode("utf-8"))
+    set_or_remove(zeroth, piexif.ImageIFD.XPKeywords, values.get("Category"), encode_xp_text)
+
+    try:
+        iso_text = str(values.get("ISO", "")).strip()
+        if iso_text and iso_text.upper() != "N/A":
+            exif[piexif.ExifIFD.ISOSpeedRatings] = int(float(iso_text))
+        else:
+            exif.pop(piexif.ExifIFD.ISOSpeedRatings, None)
+    except Exception:
+        pass
+
+    rational_fields = [
+        ("Shutter Speed", piexif.ExifIFD.ExposureTime),
+        ("F-stop", piexif.ExifIFD.FNumber),
+        ("Focal Length", piexif.ExifIFD.FocalLength),
+    ]
+    for field_name, tag in rational_fields:
+        parsed = parse_metadata_rational(values.get(field_name))
+        if parsed:
+            exif[tag] = parsed
+        else:
+            exif.pop(tag, None)
+
+    dt_value = normalize_metadata_datetime(values.get("Date"), values.get("Time"))
+    if dt_value:
+        dt_bytes = dt_value.encode("ascii", errors="ignore")
+        zeroth[piexif.ImageIFD.DateTime] = dt_bytes
+        exif[piexif.ExifIFD.DateTimeOriginal] = dt_bytes
+        exif[piexif.ExifIFD.DateTimeDigitized] = dt_bytes
+    else:
+        zeroth.pop(piexif.ImageIFD.DateTime, None)
+        exif.pop(piexif.ExifIFD.DateTimeOriginal, None)
+        exif.pop(piexif.ExifIFD.DateTimeDigitized, None)
+
+    lat_text = str(values.get("Latitude", "")).strip()
+    lon_text = str(values.get("Longitude", "")).strip()
+    if lat_text and lon_text and lat_text.upper() != "N/A" and lon_text.upper() != "N/A":
+        try:
+            lat_value = float(lat_text)
+            lon_value = float(lon_text)
+            gps[piexif.GPSIFD.GPSLatitudeRef] = b"N" if lat_value >= 0 else b"S"
+            gps[piexif.GPSIFD.GPSLatitude] = decimal_to_gps(lat_value)
+            gps[piexif.GPSIFD.GPSLongitudeRef] = b"E" if lon_value >= 0 else b"W"
+            gps[piexif.GPSIFD.GPSLongitude] = decimal_to_gps(lon_value)
+        except Exception as e:
+            print(f"GPS metadata write skipped: {e}")
+    else:
+        for tag in (
+            piexif.GPSIFD.GPSLatitudeRef,
+            piexif.GPSIFD.GPSLatitude,
+            piexif.GPSIFD.GPSLongitudeRef,
+            piexif.GPSIFD.GPSLongitude,
+        ):
+            gps.pop(tag, None)
+
+    altitude_text = str(values.get("Altitude", "")).strip()
+    if altitude_text and altitude_text.upper() != "N/A":
+        try:
+            altitude_value = float(altitude_text)
+            altitude_fraction = Fraction(abs(altitude_value)).limit_denominator(1000000)
+            gps[piexif.GPSIFD.GPSAltitudeRef] = 1 if altitude_value < 0 else 0
+            gps[piexif.GPSIFD.GPSAltitude] = (altitude_fraction.numerator, altitude_fraction.denominator)
+        except Exception as e:
+            print(f"GPS altitude metadata write skipped: {e}")
+    else:
+        gps.pop(piexif.GPSIFD.GPSAltitudeRef, None)
+        gps.pop(piexif.GPSIFD.GPSAltitude, None)
+
+    piexif.insert(piexif.dump(exif_dict), str(path))
 
 def process_images(filepaths):
     if not require_root_dir():
@@ -1144,9 +1459,9 @@ def process_images(filepaths):
         
         # Check if preview is enabled
         if show_preview.get():
-            show_preview_window(new_img, out_path, file.name)
+            show_preview_window(new_img, out_path, file.name, source_path=file)
         else:
-            new_img.save(out_path, "JPEG")
+            save_jpeg_with_metadata(new_img, out_path, file)
 
     if show_preview.get():
         status_label.config(text="Preview completed - check preview windows")
@@ -1174,9 +1489,9 @@ def drop_files(event):
     files = parse_drop_files(event.data)
 
     # Route to appropriate handler based on mode
-    if mode_var.get():  # Stitch mode
+    if is_stitch_mode():
         process_stitch(files)
-    else:  # Ratio mode
+    elif is_ratio_mode():
         process_images(files)
 
 # --- Image stitching ---
@@ -1273,9 +1588,9 @@ def process_stitch(filepaths):
         out_path = OUTPUT_DIR / f"{output_name}.jpg"
 
         if show_preview.get():
-            show_preview_window(final_img, out_path, out_path.name)
+            show_preview_window(final_img, out_path, out_path.name, source_path=filepaths[0])
         else:
-            final_img.save(out_path, "JPEG")
+            save_jpeg_with_metadata(final_img, out_path, filepaths[0])
 
         status_label.config(text=tr("status_image_stitched"))
     except Exception as e:
@@ -1474,13 +1789,32 @@ init_fonts()
 tray_icon = load_icon("tray.png", size=(32,32))
 match_icon = load_icon("match.png")
 move_icon = load_icon("move.png")
+ratio_icon = load_icon("ratio.png", size=(24, 24))
+stitch_icon = load_icon("stitch.png", size=(24, 24))
+edit_icon = load_icon("edit.png", size=(24, 24))
 
 if sv_ttk:
     sv_ttk.set_theme("dark")
 root.option_add("*Font", (UI_EN_FONT_FAMILY, 11))
 
-# Mode variable (False = Ratio, True = Stitch)
-mode_var = tk.BooleanVar(value=False)
+# Mode variable ("ratio", "stitch", or "edit")
+mode_var = tk.StringVar(value="ratio")
+
+def current_mode():
+    return mode_var.get()
+
+def is_ratio_mode():
+    return current_mode() == "ratio"
+
+def is_stitch_mode():
+    return current_mode() == "stitch"
+
+def is_edit_mode():
+    return current_mode() == "edit"
+
+def set_app_mode(mode):
+    if mode in ("ratio", "stitch", "edit"):
+        mode_var.set(mode)
 
 # --- Main Layout (Settings | Center | Explorer) ---
 main_layout = tk.Frame(root, bg="#1a1a1a")
@@ -1837,50 +2171,241 @@ def build_settings_panel(parent):
 # Build embedded settings panel
 build_settings_panel(settings_host)
 
+# --- Mode Buttons ---
+mode_button_row = tk.Frame(center_frame, bg="#1a1a1a")
+mode_button_row.pack(fill="x", padx=20, pady=(8, 0))
+
+mode_button_widgets = {}
+
+def create_mode_button(parent, mode, icon, text_key):
+    btn = tk.Button(
+        parent,
+        image=icon,
+        text=tr(text_key) if not icon else "",
+        compound="top",
+        command=lambda: set_app_mode(mode),
+        bg="#2b2b2b",
+        fg="#e6e6e6",
+        activebackground="#3a3a3a",
+        activeforeground="#ffffff",
+        relief="ridge",
+        bd=1,
+        cursor="hand2",
+        width=46,
+        height=40,
+        highlightthickness=0,
+    )
+    btn.image = icon
+    btn.pack(side="left", padx=(0, 8))
+    mode_button_widgets[mode] = btn
+    return btn
+
+create_mode_button(mode_button_row, "ratio", ratio_icon, "mode_ratio")
+create_mode_button(mode_button_row, "stitch", stitch_icon, "mode_stitch")
+create_mode_button(mode_button_row, "edit", edit_icon, "mode_edit")
+
 # --- Drop Zone ---
 drop_frame, drop_label, drop_inner = create_drop_zone(center_frame, tr("drop_hint"), icon=tray_icon)
 drop_frame.drop_target_register(DND_FILES)
 drop_frame.dnd_bind("<<Drop>>", drop_files)
 
 
+def build_metadata_editor(parent):
+    frame = tk.Frame(parent, bg="#2b2b2b", highlightbackground="#5a5a5a",
+                     highlightthickness=2, bd=0, relief="flat")
+
+    current_image_path = {"path": None}
+    edit_field_vars = {
+        "Camera Model": tk.StringVar(value=""),
+        "Date": tk.StringVar(value=""),
+        "Time": tk.StringVar(value=""),
+        "ISO": tk.StringVar(value=""),
+        "Shutter Speed": tk.StringVar(value=""),
+        "F-stop": tk.StringVar(value=""),
+        "Focal Length": tk.StringVar(value=""),
+        "Latitude": tk.StringVar(value=""),
+        "Longitude": tk.StringVar(value=""),
+        "Altitude": tk.StringVar(value=""),
+        "Category": tk.StringVar(value=""),
+    }
+
+    header = tk.Frame(frame, bg="#2b2b2b")
+    header.pack(fill="x", padx=18, pady=(14, 8))
+
+    title = tk.Label(header, text=tr("metadata_title"), font=FONT_LARGE,
+                     bg="#2b2b2b", fg="#ffd900")
+    title.pack(side="left")
+
+    actions = tk.Frame(header, bg="#2b2b2b")
+    actions.pack(side="right")
+
+    body = tk.Frame(frame, bg="#2b2b2b")
+    body.pack(fill="both", expand=True, padx=18, pady=(0, 16))
+
+    form_panel = tk.Frame(body, bg="#2b2b2b")
+    form_panel.pack(fill="both", expand=True)
+
+    hint_label = tk.Label(form_panel, text=tr("metadata_hint"), font=FONT_NORMAL,
+                          bg="#2b2b2b", fg="#888888", anchor="w")
+    hint_label.pack(fill="x", pady=(0, 8))
+
+    field_rows = []
+    field_specs = [
+        ("Camera Model", "metadata_model"),
+        ("Date", "metadata_date"),
+        ("Time", "metadata_time"),
+        ("ISO", "metadata_iso"),
+        ("Shutter Speed", "metadata_shutter"),
+        ("F-stop", "metadata_fstop"),
+        ("Focal Length", "metadata_focal"),
+        ("Latitude", "metadata_latitude"),
+        ("Longitude", "metadata_longitude"),
+        ("Altitude", "metadata_altitude"),
+        ("Category", "metadata_category"),
+    ]
+
+    for field_name, label_key in field_specs:
+        row = tk.Frame(form_panel, bg="#2b2b2b")
+        row.pack(fill="x", pady=4)
+        lbl = tk.Label(row, text=tr(label_key), width=16, anchor="w",
+                       font=FONT_NORMAL, bg="#2b2b2b", fg="#e6e6e6")
+        lbl.pack(side="left", padx=(0, 8))
+        entry = tk.Entry(
+            row,
+            textvariable=edit_field_vars[field_name],
+            font=FONT_NORMAL,
+            bg="#1f1f1f",
+            fg="#e6e6e6",
+            insertbackground="#ffd900",
+            relief="flat",
+            bd=1,
+        )
+        entry.pack(side="left", fill="x", expand=True)
+        field_rows.append((lbl, label_key))
+
+    def clear_form():
+        current_image_path["path"] = None
+        for var in edit_field_vars.values():
+            var.set("")
+        hint_label.config(text=tr("metadata_hint"), fg="#888888")
+
+    def load_image(path):
+        if not path:
+            clear_form()
+            return
+        current_image_path["path"] = str(path)
+        details = get_photo_details(path)
+        for field_name, var in edit_field_vars.items():
+            var.set("" if details.get(field_name) == "N/A" else details.get(field_name, ""))
+        hint_label.config(text=str(path), fg="#ffd900")
+
+    def current_form_values():
+        return {field: var.get() for field, var in edit_field_vars.items()}
+
+    def apply_current():
+        path = current_image_path["path"]
+        if not path:
+            status_label.config(text=tr("status_metadata_no_selection"))
+            return
+        values = current_form_values()
+        try:
+            write_image_metadata(path, values)
+            status_label.config(text=tr("status_metadata_saved").format(count=1))
+            load_image(path)
+        except Exception as e:
+            messagebox.showerror("Metadata Error", f"{Path(path).name}: {e}")
+
+    apply_selected_btn = tk.Button(actions, text=tr("metadata_apply_selected"), command=apply_current,
+                                   font=FONT_NORMAL, bg="#3a3a3a", fg="#ffd900",
+                                   relief="ridge", bd=1, cursor="hand2")
+    apply_selected_btn.pack(side="left", padx=4)
+
+    clear_btn = tk.Button(actions, text=tr("clear"), command=clear_form,
+                          font=FONT_NORMAL, bg="#3a3a3a", fg="#888888",
+                          relief="ridge", bd=1, cursor="hand2")
+    clear_btn.pack(side="left", padx=4)
+
+    def refresh_editor_texts():
+        title.config(text=tr("metadata_title"))
+        apply_selected_btn.config(text=tr("metadata_apply_selected"))
+        clear_btn.config(text=tr("clear"))
+        if not current_image_path["path"]:
+            hint_label.config(text=tr("metadata_hint"))
+        for label, key in field_rows:
+            label.config(text=tr(key))
+
+    language_refreshers.append(refresh_editor_texts)
+
+    frame.load_image = load_image
+    frame.clear_form = clear_form
+    return frame
+
+
+edit_frame = build_metadata_editor(center_frame)
+
+
 def update_mode_ui(*a):
     """Update UI colors and labels based on mode."""
-    if mode_var.get():  # Stitch mode
+    mode = current_mode()
+
+    def pack_workspace(widget):
+        before_widget = globals().get("title_input_frame")
+        pack_kwargs = {"pady": 12, "padx": 20, "fill": "both", "expand": True}
+        if before_widget and before_widget.winfo_exists():
+            widget.pack(before=before_widget, **pack_kwargs)
+        else:
+            widget.pack(**pack_kwargs)
+
+    for btn_mode, btn in mode_button_widgets.items():
+        active = btn_mode == mode
+        active_color = {"ratio": "#ffd900", "stitch": "#ff6b6b", "edit": "#4ade80"}.get(btn_mode, "#ffd900")
+        btn.config(
+            bg="#3a3a3a" if active else "#2b2b2b",
+            activebackground="#4a4a4a" if active else "#3a3a3a",
+            highlightbackground=active_color,
+            relief="sunken" if active else "ridge",
+        )
+
+    if is_edit_mode():
+        root.config(bg="#1a2a20")
+        title_frame.config(bg="#1a2a20")
+        title_label.config(text=tr("title_edit"), bg="#1a2a20", fg="#4ade80")
+        drop_frame.pack_forget()
+        if not edit_frame.winfo_manager():
+            pack_workspace(edit_frame)
+        mode_button_row.config(bg="#1a1a1a")
+        return
+
+    edit_frame.pack_forget()
+    if not drop_frame.winfo_manager():
+        pack_workspace(drop_frame)
+
+    if is_stitch_mode():
         root.config(bg="#2a1a1a")
         title_frame.config(bg="#3a1a1a")
         title_label.config(text=tr("title_stitch"), bg="#3a1a1a", fg="#ff6b6b")
-        drop_label.config(text=tr("drop_hint"), bg="#2b1a1a", fg="#e6e6e6")
-        drop_frame.config(bg="#2b1a1a", highlightbackground="#6b3a3a")
-        drop_inner.config(bg="#2b1a1a")
-        # Update icon label background
-        for child in drop_inner.winfo_children():
-            if isinstance(child, tk.Label) and child.cget("image"):
-                child.config(bg="#2b1a1a")
-        # Update toggle frames and buttons backgrounds
-        toggles_frame.config(bg="#2a1a1a")
-        ratio_row.config(bg="#2a1a1a")
-        ratio_label.config(bg="#2a1a1a")
-        mode_row.config(bg="#2a1a1a")
-        details_row.config(bg="#2a1a1a")
-        empty_row.config(bg="#2a1a1a")
-    else:  # Ratio mode
+        drop_bg = "#2b1a1a"
+        drop_highlight = "#6b3a3a"
+        controls_bg = "#2a1a1a"
+    else:
         root.config(bg="#1a1a1a")
         title_frame.config(bg="#1a1a1a")
         title_label.config(text=tr("title_ratio"), bg="#1a1a1a", fg="#ffd900")
-        drop_label.config(text=tr("drop_hint"), bg="#2b2b2b", fg="#e6e6e6")
-        drop_frame.config(bg="#2b2b2b", highlightbackground="#5a5a5a")
-        drop_inner.config(bg="#2b2b2b")
-        # Update icon label background
-        for child in drop_inner.winfo_children():
-            if isinstance(child, tk.Label) and child.cget("image"):
-                child.config(bg="#2b2b2b")
-        # Update toggle frames and buttons backgrounds
-        toggles_frame.config(bg="#1a1a1a")
-        ratio_row.config(bg="#1a1a1a")
-        ratio_label.config(bg="#1a1a1a")
-        mode_row.config(bg="#1a1a1a")
-        details_row.config(bg="#1a1a1a")
-        empty_row.config(bg="#1a1a1a")
+        drop_bg = "#2b2b2b"
+        drop_highlight = "#5a5a5a"
+        controls_bg = "#1a1a1a"
+
+    drop_label.config(text=tr("drop_hint"), bg=drop_bg, fg="#e6e6e6")
+    drop_frame.config(bg=drop_bg, highlightbackground=drop_highlight)
+    drop_inner.config(bg=drop_bg)
+    for child in drop_inner.winfo_children():
+        if isinstance(child, tk.Label) and child.cget("image"):
+            child.config(bg=drop_bg)
+
+    for widget_name in ("toggles_frame", "ratio_row", "ratio_label", "details_row", "empty_row"):
+        widget = globals().get(widget_name)
+        if widget:
+            widget.config(bg=controls_bg)
 
 mode_var.trace_add("write", update_mode_ui)
 
@@ -2095,6 +2620,8 @@ def build_explorer_panel(parent):
             state["selected"] = False
             apply_thumbnail_style(state)
         update_selection_label()
+        if is_edit_mode() and hasattr(edit_frame, "clear_form"):
+            edit_frame.clear_form()
     
     def create_thumbnail(parent, img_path, idx):
         """Create a thumbnail widget for an image with lazy loading and selection."""
@@ -2180,6 +2707,15 @@ def build_explorer_panel(parent):
             nonlocal last_clicked_index
             is_shift_click = bool(e.state & 0x0001)
 
+            if is_edit_mode():
+                clear_selection()
+                set_thumbnail_selected(idx, True)
+                last_clicked_index = idx
+                update_selection_label()
+                if hasattr(edit_frame, "load_image"):
+                    edit_frame.load_image(image_file_paths[idx])
+                return
+
             if is_shift_click:
                 anchor = last_clicked_index if last_clicked_index is not None else idx
                 start, end = sorted((anchor, idx))
@@ -2262,6 +2798,8 @@ def build_explorer_panel(parent):
     
     def process_selected_batch():
         """Process all selected images in batch."""
+        if is_edit_mode():
+            return
         if not selected_indices:
             messagebox.showwarning(tr("warn_no_selection_title"), tr("warn_no_selection_msg"))
             return
@@ -2279,7 +2817,7 @@ def build_explorer_panel(parent):
         drop_files(fake_event)
         
         # Keep selection active so the user can quickly reprocess the same set.
-        if mode_var.get():
+        if is_stitch_mode():
             status_label.config(text=tr("status_image_stitched"))
         else:
             status_label.config(text=tr("status_processed_images").format(count=len(selected_files)))
@@ -2301,6 +2839,29 @@ def build_explorer_panel(parent):
                                  relief="ridge", bd=1, cursor="hand2", 
                                  activeforeground="#ffd900", activebackground="#3a3a3a")
     process_batch_btn.pack(side="left", padx=4)
+
+    def update_explorer_for_mode(*_args):
+        nonlocal last_clicked_index
+        if is_edit_mode():
+            process_batch_btn.pack_forget()
+            if len(selected_indices) > 1:
+                keep_index = last_clicked_index if last_clicked_index in selected_indices else next(iter(selected_indices))
+                for index in list(selected_indices):
+                    set_thumbnail_selected(index, index == keep_index)
+                last_clicked_index = keep_index
+            if selected_indices and hasattr(edit_frame, "load_image"):
+                selected_index = next(iter(selected_indices))
+                if selected_index < len(image_file_paths):
+                    edit_frame.load_image(image_file_paths[selected_index])
+            elif hasattr(edit_frame, "clear_form"):
+                edit_frame.clear_form()
+        else:
+            if not process_batch_btn.winfo_manager():
+                process_batch_btn.pack(side="left", padx=4)
+        update_selection_label()
+
+    mode_var.trace_add("write", update_explorer_for_mode)
+    update_explorer_for_mode()
     
 
     def refresh_explorer_paths():
@@ -2342,7 +2903,6 @@ build_explorer_panel(explorer_host)
 # --- Declare toggle frames early for update_mode_ui ---
 toggles_frame = tk.Frame(center_frame)
 ratio_row = tk.Frame(toggles_frame)
-mode_row = tk.Frame(toggles_frame)
 details_row = tk.Frame(toggles_frame)
 empty_row = tk.Frame(toggles_frame)
 
@@ -2364,29 +2924,6 @@ ratio_dropdown["menu"].config(
     bg="#3a3a3a", fg="white", activebackground="#4a4a4a", activeforeground="white", font=FONT_NORMAL
 )
 ratio_dropdown.pack(side="left")
-
-# --- Row 1: Mode Toggle (Ratio/Stitch) ---
-mode_row.grid(row=0, column=1, padx=12, pady=6)
-
-mode_ratio = tk.Label(mode_row, text=tr("mode_ratio"), font=FONT_LARGE)
-mode_ratio.pack(side="left", padx=6)
-
-mode_toggle = ToggleSwitch(mode_row, variable=mode_var)
-mode_toggle.pack(side="left")
-
-mode_stitch = tk.Label(mode_row, text=tr("mode_stitch"), font=FONT_LARGE)
-mode_stitch.pack(side="left", padx=6)
-
-def update_mode_colors(*a):
-    if mode_var.get():
-        mode_ratio.config(fg="#888888")
-        mode_stitch.config(fg="#ff6b6b")
-    else:
-        mode_ratio.config(fg="#ffd900")
-        mode_stitch.config(fg="#888888")
-
-mode_var.trace_add("write", update_mode_colors)
-update_mode_colors()
 
 # --- Row 2: Photo Details Toggle ---
 details_var = tk.BooleanVar(value=False)
@@ -2644,7 +3181,7 @@ details_var.trace_add("write", update_font_selector_state)
 
 # Hide/show details and font rows based on mode (keep space in layout)
 def update_mode_visibility(*a):
-    if mode_var.get():  # Stitch mode - hide children but keep row space
+    if not is_ratio_mode():  # Stitch/Edit modes - hide ratio-only stamp controls
         details_off.pack_forget()
         details_toggle.pack_forget()
         details_on.pack_forget()
@@ -2681,8 +3218,6 @@ def refresh_localized_ui(*a):
     btn_transfer.txt_lbl.config(text=tr("btn_transfer"))
     btn_match.txt_lbl.config(text=tr("btn_match_nefs"))
     ratio_label.config(text=tr("title_ratio"))
-    mode_ratio.config(text=tr("mode_ratio"))
-    mode_stitch.config(text=tr("mode_stitch"))
     details_off.config(text=tr("details_clean"))
     details_on.config(text=tr("details_stamped"))
     update_font_selector_state()
