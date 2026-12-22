@@ -20,6 +20,11 @@ except ImportError:
 
 import ctypes as ct
 
+try:
+    import tkintermapview
+except ImportError:
+    tkintermapview = None
+
 def dark_title_bar(window):
     window.update()
     DWMWA_USE_IMMERSIVE_DARK_MODE = 20
@@ -106,7 +111,14 @@ BUILTIN_TRANSLATIONS = {
         "metadata_latitude": "Latitude",
         "metadata_longitude": "Longitude",
         "metadata_altitude": "Altitude",
-        "metadata_category": "Category Tag"
+        "metadata_category": "Category Tag",
+        "map_title": "Interactive Map Coordinate Selector",
+        "map_search": "Search Location:",
+        "map_btn_search": "Search",
+        "map_btn_apply": "Apply",
+        "map_btn_cancel": "Cancel",
+        "map_no_coords": "Please select a location on the map first.",
+        "map_search_error": "Could not find address: {address}"
     },
     "JP": {
         "title_ratio": "白枠",
@@ -147,7 +159,14 @@ BUILTIN_TRANSLATIONS = {
         "explorer_selected_prefix": "選択中",
         "explorer_process_selected": "選択を処理",
         "warn_no_selection_title": "未選択",
-        "warn_no_selection_msg": "処理する画像を選択してください"
+        "warn_no_selection_msg": "処理する画像を選択してください",
+        "map_title": "インタラクティブ地図座標選択",
+        "map_search": "場所を検索:",
+        "map_btn_search": "検索",
+        "map_btn_apply": "適用",
+        "map_btn_cancel": "キャンセル",
+        "map_no_coords": "最初に地図上で場所を選択してください。",
+        "map_search_error": "アドレスが見つかりませんでした: {address}"
     }
 }
 
@@ -2210,6 +2229,203 @@ drop_frame.drop_target_register(DND_FILES)
 drop_frame.dnd_bind("<<Drop>>", drop_files)
 
 
+
+def open_map_selector(parent, lat_var, lon_var):
+    """Open a Toplevel window with an embedded OpenStreetMap to select coordinates."""
+    if not tkintermapview:
+        messagebox.showerror(
+            "Map Error",
+            "The map library 'tkintermapview' is not installed or could not be loaded.",
+            parent=parent
+        )
+        return
+
+    map_win = tk.Toplevel(parent)
+    map_win.title(tr("map_title"))
+    map_win.configure(bg="#2b2b2b")
+    
+    # Transient and grab make the window modal
+    map_win.transient(parent)
+    map_win.grab_set()
+
+    # Center window relative to parent
+    map_win.update_idletasks()
+    parent_x = parent.winfo_rootx()
+    parent_y = parent.winfo_rooty()
+    parent_width = parent.winfo_width()
+    parent_height = parent.winfo_height()
+    
+    win_width = 850
+    win_height = 650
+    x = parent_x + (parent_width - win_width) // 2
+    y = parent_y + (parent_height - win_height) // 2
+    map_win.geometry(f"{win_width}x{win_height}+{x}+{y}")
+
+    # Track selected state and marker
+    selected_coords = {
+        "lat": None,
+        "lon": None
+    }
+    current_marker = [None]
+
+    def update_marker(lat, lon):
+        selected_coords["lat"] = lat
+        selected_coords["lon"] = lon
+        coord_lbl.config(text=f"Latitude: {lat:.6f}   |   Longitude: {lon:.6f}")
+        
+        if current_marker[0]:
+            current_marker[0].delete()
+        current_marker[0] = map_widget.set_marker(lat, lon, text="Selected Position")
+
+    def search_location():
+        address = search_entry.get().strip()
+        if address:
+            try:
+                loc = map_widget.set_address(address)
+                if loc:
+                    lat = getattr(loc, "latitude", loc[0] if isinstance(loc, tuple) else None)
+                    lon = getattr(loc, "longitude", loc[1] if isinstance(loc, tuple) else None)
+                    if lat is not None and lon is not None:
+                        update_marker(lat, lon)
+                else:
+                    # Fallback center position
+                    pos = map_widget.get_position()
+                    update_marker(pos[0], pos[1])
+            except Exception as e:
+                print(f"Map search geocoding error: {e}")
+                try:
+                    pos = map_widget.get_position()
+                    update_marker(pos[0], pos[1])
+                except:
+                    pass
+
+    # Address search bar at the top
+    search_frame = tk.Frame(map_win, bg="#2b2b2b")
+    search_frame.pack(fill="x", padx=15, pady=10)
+    
+    search_label = tk.Label(search_frame, text=tr("map_search"), font=FONT_NORMAL, bg="#2b2b2b", fg="#e6e6e6")
+    search_label.pack(side="left", padx=(0, 6))
+    
+    search_entry = tk.Entry(
+        search_frame,
+        font=FONT_NORMAL,
+        bg="#1f1f1f",
+        fg="#e6e6e6",
+        insertbackground="#ffd900",
+        relief="flat",
+        bd=1
+    )
+    search_entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
+    search_entry.bind("<Return>", lambda e: search_location())
+    
+    search_btn = tk.Button(
+        search_frame,
+        text=tr("map_btn_search"),
+        font=FONT_NORMAL,
+        bg="#3a3a3a",
+        fg="#ffd900",
+        activebackground="#4a4a4a",
+        activeforeground="#ffd900",
+        relief="ridge",
+        bd=1,
+        cursor="hand2",
+        command=search_location
+    )
+    search_btn.pack(side="left")
+
+    # Map container
+    map_frame = tk.Frame(map_win, bg="#1a1a1a", highlightbackground="#5a5a5a", highlightthickness=1)
+    map_frame.pack(fill="both", expand=True, padx=15, pady=(0, 10))
+    
+    map_widget = tkintermapview.TkinterMapView(map_frame, corner_radius=0)
+    
+    # Use Google Maps tile server for instant global performance and high detail!
+    lang = "ja" if app_language.get() == "JP" else "en"
+    map_widget.set_tile_server(f"https://mt0.google.com/vt/lyrs=m&hl={lang}&x={{x}}&y={{y}}&z={{z}}", max_zoom=22)
+    
+    map_widget.pack(fill="both", expand=True)
+
+    # Click command on map
+    def map_click(coords):
+        update_marker(coords[0], coords[1])
+    map_widget.add_left_click_map_command(map_click)
+
+    # Coordinates display label
+    coord_lbl = tk.Label(
+        map_win,
+        text="Latitude: N/A   |   Longitude: N/A",
+        font=FONT_LARGE,
+        bg="#2b2b2b",
+        fg="#ffd900"
+    )
+    coord_lbl.pack(pady=(0, 10))
+
+    # Controls frame at the bottom
+    btn_frame = tk.Frame(map_win, bg="#2b2b2b")
+    btn_frame.pack(pady=(0, 15))
+
+    def on_apply():
+        if selected_coords["lat"] is not None and selected_coords["lon"] is not None:
+            lat_var.set(f"{selected_coords['lat']:.6f}")
+            lon_var.set(f"{selected_coords['lon']:.6f}")
+            map_win.destroy()
+        else:
+            messagebox.showwarning(
+                "No Location Selected",
+                tr("map_no_coords"),
+                parent=map_win
+            )
+
+    apply_btn = tk.Button(
+        btn_frame,
+        text=tr("map_btn_apply"),
+        font=FONT_NORMAL,
+        bg="#3a3a3a",
+        fg="#ffd900",
+        activebackground="#4a4a4a",
+        activeforeground="#ffd900",
+        relief="ridge",
+        bd=1,
+        width=12,
+        cursor="hand2",
+        command=on_apply
+    )
+    apply_btn.pack(side="left", padx=10)
+
+    cancel_btn = tk.Button(
+        btn_frame,
+        text=tr("map_btn_cancel"),
+        font=FONT_NORMAL,
+        bg="#3a3a3a",
+        fg="#e6e6e6",
+        activebackground="#4a4a4a",
+        activeforeground="#ffffff",
+        relief="ridge",
+        bd=1,
+        width=12,
+        cursor="hand2",
+        command=map_win.destroy
+    )
+    cancel_btn.pack(side="left", padx=10)
+
+    # Determine initial map coordinates
+    start_lat, start_lon = None, None
+    try:
+        start_lat = float(lat_var.get().strip())
+        start_lon = float(lon_var.get().strip())
+    except ValueError:
+        pass
+
+    if start_lat is not None and start_lon is not None:
+        map_widget.set_position(start_lat, start_lon)
+        map_widget.set_zoom(15)
+        update_marker(start_lat, start_lon)
+    else:
+        # Default starting position is Tokyo
+        map_widget.set_position(35.6762, 139.6503)
+        map_widget.set_zoom(4)
+
+
 def build_metadata_editor(parent):
     frame = tk.Frame(parent, bg="#2b2b2b", highlightbackground="#5a5a5a",
                      highlightthickness=2, bd=0, relief="flat")
@@ -2270,6 +2486,23 @@ def build_metadata_editor(parent):
         lbl = tk.Label(row, text=tr(label_key), width=16, anchor="w",
                        font=FONT_NORMAL, bg="#2b2b2b", fg="#e6e6e6")
         lbl.pack(side="left", padx=(0, 8))
+
+        if field_name in ("Latitude", "Longitude"):
+            map_btn = tk.Button(
+                row,
+                text="📍 Map",
+                font=FONT_SMALL,
+                bg="#3a3a3a",
+                fg="#ffd900",
+                activebackground="#4a4a4a",
+                activeforeground="#ffd900",
+                relief="ridge",
+                bd=1,
+                cursor="hand2",
+                command=lambda: open_map_selector(root, edit_field_vars["Latitude"], edit_field_vars["Longitude"])
+            )
+            map_btn.pack(side="right", padx=(6, 0))
+
         entry = tk.Entry(
             row,
             textvariable=edit_field_vars[field_name],
@@ -2611,6 +2844,17 @@ def build_explorer_panel(parent):
         state["filename"].config(bg=bg, fg="#ffd900")
         state["details"].config(bg=bg, fg=details_fg)
 
+    def set_thumbnail_selected(index, is_selected):
+        thumb_state = thumbnail_states.get(index)
+        if not thumb_state:
+            return
+        thumb_state["selected"] = is_selected
+        if is_selected:
+            selected_indices.add(index)
+        else:
+            selected_indices.discard(index)
+        apply_thumbnail_style(thumb_state)
+
     def clear_selection():
         """Clear explorer selection and reset thumbnail highlight state."""
         nonlocal last_clicked_index
@@ -2690,17 +2934,6 @@ def build_explorer_panel(parent):
             "details": details,
         }
         thumbnail_states[idx] = state
-        
-        def set_thumbnail_selected(index, is_selected):
-            thumb_state = thumbnail_states.get(index)
-            if not thumb_state:
-                return
-            thumb_state["selected"] = is_selected
-            if is_selected:
-                selected_indices.add(index)
-            else:
-                selected_indices.discard(index)
-            apply_thumbnail_style(thumb_state)
 
         # Click handler for selection (supports shift-click range select)
         def on_click(e):

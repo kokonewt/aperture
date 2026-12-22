@@ -62,5 +62,12 @@
   "metadata_latitude": "Latitude",
   "metadata_longitude": "Longitude",
   "metadata_altitude": "Altitude",
-  "metadata_category": "Category Tag"
+  "metadata_category": "Category Tag",
+  "map_title": "Interactive Map Coordinate Selector",
+  "map_search": "Search Location:",
+  "map_btn_search": "Search",
+  "map_btn_apply": "Apply",
+  "map_btn_cancel": "Cancel",
+  "map_no_coords": "Please select a location on the map first.",
+  "map_search_error": "Could not find address: {address}"
 }

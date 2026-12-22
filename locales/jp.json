@@ -36,5 +36,12 @@
   "explorer_selected_prefix": "選択中",
   "explorer_process_selected": "選択を処理",
   "warn_no_selection_title": "未選択",
-  "warn_no_selection_msg": "処理する画像を選択してください"
+  "warn_no_selection_msg": "処理する画像を選択してください",
+  "map_title": "インタラクティブ地図座標選択",
+  "map_search": "場所を検索:",
+  "map_btn_search": "検索",
+  "map_btn_apply": "適用",
+  "map_btn_cancel": "キャンセル",
+  "map_no_coords": "最初に地図上で場所を選択してください。",
+  "map_search_error": "アドレスが見つかりませんでした: {address}"
 }
