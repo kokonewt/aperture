@@ -5,10 +5,13 @@ Everything here is UI-independent and safe to call from worker threads. The wind
 """
 import ctypes as ct
 import functools
+import math
 import os
 import re
 import shutil
 import sys
+import threading
+from collections import OrderedDict
 from datetime import datetime
 from fractions import Fraction
 from pathlib import Path
@@ -76,20 +79,79 @@ def list_files_with_ext(directory, extensions):
     Unlike combining Path.glob("*.jpg") + Path.glob("*.JPG"), this never yields the
     same file twice on case-insensitive filesystems such as Windows.
     """
-    directory = Path(directory)
-    if not directory.is_dir():
-        return []
+    return [Path(e.path) for e in _scan_files(directory, extensions)]
+
+
+def _scan_files(directory, extensions):
+    """DirEntry objects for files with a matching suffix; on Windows their stat() comes from the listing."""
     exts = tuple(e.lower() for e in extensions)
-    return [p for p in directory.iterdir() if p.suffix.lower() in exts and p.is_file()]
+    try:
+        with os.scandir(directory) as entries:
+            return [e for e in entries if os.path.splitext(e.name)[1].lower() in exts and e.is_file()]
+    except OSError:
+        return []
 
 
-def open_image_upright(path):
-    """Open an image fully loaded, rotated per its EXIF Orientation, and in RGB mode."""
+def _draft_long_side(src, max_side):
+    """Let libjpeg decode at 1/2, 1/4 or 1/8 scale while the long side stays >= max_side.
+
+    Decoding a 20 MP JPEG at reduced scale is several times faster than decoding it fully
+    and shrinking afterwards. No-op for other formats or when max_side is not smaller.
+    """
+    if not max_side or src.format != "JPEG":
+        return
+    w, h = src.size
+    r = max_side / max(w, h)
+    if r < 1:
+        # draft() keeps BOTH sides >= the box, so give it the box of the target size, not a square.
+        src.draft("RGB", (max(1, math.ceil(w * r)), max(1, math.ceil(h * r))))
+
+
+def open_image_upright(path, max_side=None):
+    """Open an image fully loaded, rotated per its EXIF Orientation, and in RGB mode.
+
+    max_side allows decoding at reduced resolution (the result's long side is still >= max_side).
+    """
     with Image.open(path) as src:
+        _draft_long_side(src, max_side)
         img = ImageOps.exif_transpose(src)  # always returns a loaded copy
     if img.mode != "RGB":
         img = img.convert("RGB")
     return img
+
+
+_SOURCE_CACHE = OrderedDict()
+_SOURCE_CACHE_LOCK = threading.Lock()
+_SOURCE_CACHE_SIZE = 12
+
+
+def load_preview_source(path, max_side):
+    """Upright RGB copy of a photo shrunk to max_side, cached by path, mtime and size.
+
+    Previews re-render the same photo on every settings change; decoding a camera JPEG
+    costs far more than the render itself, so the shrunken source is kept. Returns a copy
+    the caller may modify.
+    """
+    path = Path(path)
+    try:
+        stat = path.stat()
+        key = (os.path.normcase(str(path)), stat.st_mtime_ns, stat.st_size, max_side)
+    except OSError:
+        key = None
+    if key is not None:
+        with _SOURCE_CACHE_LOCK:
+            cached = _SOURCE_CACHE.get(key)
+            if cached is not None:
+                _SOURCE_CACHE.move_to_end(key)
+                return cached.copy()
+    img = open_image_upright(path, max_side=max_side)
+    img.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+    if key is not None:
+        with _SOURCE_CACHE_LOCK:
+            _SOURCE_CACHE[key] = img
+            while len(_SOURCE_CACHE) > _SOURCE_CACHE_SIZE:
+                _SOURCE_CACHE.popitem(last=False)
+    return img.copy()
 
 
 def expand_dropped_paths(paths):
@@ -841,9 +903,7 @@ def render_ratio_image(file, settings, max_size=None):
     so the preview matches the full-size result). Returns (image, output_path).
     """
     file = Path(file)
-    img = open_image_upright(file)
-    if max_size:
-        img.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
+    img = load_preview_source(file, max_size) if max_size else open_image_upright(file)
     w, h = img.size
     selected_ratio = settings["ratio"]
     target_ratio = settings["target_ratio"]
@@ -1034,10 +1094,14 @@ def render_stitch(filepaths, settings, max_size=None):
 
     max_size downsizes each source first (for previews). Returns (image, output_path).
     """
-    images = [open_image_upright(f) for f in filepaths]
-    if max_size:
-        for img in images:
-            img.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
+    # Decode the sources in parallel: Pillow releases the GIL while decoding JPEGs.
+    load = (lambda f: load_preview_source(f, max_size)) if max_size else open_image_upright
+    if len(filepaths) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(4, len(filepaths))) as pool:
+            images = list(pool.map(load, filepaths))
+    else:
+        images = [load(f) for f in filepaths]
 
     # Resize all images to the widest width.
     max_width = max(img.width for img in images)
@@ -1255,12 +1319,12 @@ def extract_number(path):
 def list_photos(directory, extensions=IMAGE_EXTENSIONS, newest_first_by="number"):
     """Photos in a folder as plain dicts, newest first (by frame number or modification time)."""
     entries = []
-    for path in list_files_with_ext(directory, extensions):
+    for entry in _scan_files(directory, extensions):
         try:
-            stat = path.stat()
+            stat = entry.stat()   # served from the directory listing on Windows: no extra disk access
         except OSError:
             continue
-        entries.append({"path": str(path), "name": path.name, "stem": path.stem,
+        entries.append({"path": entry.path, "name": entry.name, "stem": os.path.splitext(entry.name)[0],
                         "size": stat.st_size, "mtime": stat.st_mtime})
     if newest_first_by == "mtime":
         entries.sort(key=lambda e: e["mtime"], reverse=True)
@@ -1305,8 +1369,7 @@ def folder_signature(directory, extensions=IMAGE_EXTENSIONS):
 def make_thumbnail(path, size):
     """Small upright RGB copy of an image, decoded at reduced resolution where possible."""
     with Image.open(path) as src:
-        if src.format == "JPEG":
-            src.draft("RGB", (size * 2, size * 2))  # let libjpeg decode at 1/2..1/8 scale
+        _draft_long_side(src, size)
         img = ImageOps.exif_transpose(src)
     if img.mode != "RGB":
         img = img.convert("RGB")

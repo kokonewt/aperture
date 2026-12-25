@@ -177,7 +177,7 @@ svg.icon { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-w
 .panel-title { font: 600 18px/1.2 var(--font-display); letter-spacing: -.2px; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .panel-title .count { color: var(--text-3); font-weight: 500; margin-left: 6px; font-size: 15px; }
 .panel-sub { color: var(--text-3); font-size: 12px; margin-top: -6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.panel-body { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 4px 12px 16px 14px; min-height: 0; }
+.panel-body { flex: 1; overflow-y: auto; overflow-x: hidden; scrollbar-gutter: stable; padding: 4px 4px 16px 14px; min-height: 0; }
 .panel-foot {
   height: 42px; border-top: 1px solid var(--line); display: flex; align-items: center; gap: 8px; padding: 0 10px 0 16px; color: var(--text-2); font-size: 12px; flex: none;
 }
@@ -188,10 +188,12 @@ svg.icon { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-w
 .panel-resizer::after { content: ""; position: absolute; right: 0; top: 0; bottom: 0; width: 2px; background: transparent; transition: background var(--t2); }
 .panel-resizer:hover::after, .app.resizing .panel-resizer::after { background: var(--accent); }
 
-.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(var(--tile), 1fr)); gap: 6px; padding: 3px; }
+/* Virtualized: library.js positions the tiles (GRID_PAD 3px, GRID_GAP 6px) and sizes the grid. */
+.grid { position: relative; }
 .tile {
-  position: relative; aspect-ratio: 1; border-radius: var(--r-s); background: var(--raised); overflow: hidden; cursor: pointer;
+  position: absolute; border-radius: var(--r-s); background: var(--raised); overflow: hidden; cursor: pointer;
   transition: box-shadow var(--t2) var(--ease-out);
+  contain: layout paint style;
 }
 .tile img { width: 100%; height: 100%; object-fit: cover; display: block; opacity: 0; transition: opacity var(--t2) var(--ease-out), transform var(--t3) var(--ease-out); pointer-events: none; }
 .tile img.loaded { opacity: 1; }
@@ -251,8 +253,9 @@ svg.icon { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-w
 .frame img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; transition: opacity var(--t2) var(--ease-out); }
 .frame img.out { opacity: 0; }
 .frame img.original { opacity: 0; }
-.stage.comparing .frame img.preview { opacity: 0; }
-.stage.comparing .frame img.original { opacity: 1; }
+/* Swap only once the original has arrived (it loads lazily), so Compare never flashes an empty frame. */
+.stage.comparing .frame:has(img.original.ready) img.preview { opacity: 0; }
+.stage.comparing .frame img.original.ready { opacity: 1; }
 .stage .busy { position: absolute; right: 18px; top: 16px; opacity: 0; transition: opacity var(--t2); }
 .stage.loading .busy { opacity: 1; transition-delay: 250ms; }
 .stage-msg { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; color: var(--text-2); padding: 24px; }

@@ -47,6 +47,15 @@ Settings live in `%USERPROFILE%/AppData/Local/Aperture/settings.json` (`core.loa
 - Deleting goes to the Recycle Bin (`core.send_to_recycle_bin`); deleting permanently needs a second confirmation in the UI.
 - Metadata editing only supports JPG/JPEG.
 
+## Performance
+Camera JPEGs (~20 MP, 6-7 MB) cost about 70 ms just to entropy-decode, even at reduced scale, so avoid decoding the same file twice:
+- Thumbnails are cached on disk in `%LOCALAPPDATA%/Aperture/thumbs` (`MediaServer._thumb_bytes`, pruned at startup).
+- Previews render from `core.load_preview_source()`, an in-memory cache of the shrunk source. Settings changes re-render in ~10 ms. `Api.prefetch_previews` warms it for the next and previous photos.
+- `core.open_image_upright(path, max_side=...)` decodes JPEGs at 1/2, 1/4 or 1/8 scale. Exports always use full resolution.
+- `Api.render_preview` renders one preview at a time, and superseded requests return `{"stale": True}`. Batch exports run on `EXPORT_WORKERS` threads.
+- The photo list is virtualized (`renderWindow` in `ui/js/library.js`): only tiles near the viewport exist in the DOM. Don't query `.tile` elements to find photos; use `S.lists`, `S.ui.grid` and `revealPath()`.
+- Put images into the page after `img.decode()`, inserting the decoded element itself, so large images don't stall the frame that paints them.
+
 ## Running and building
 ```powershell
 pip install pywebview pillow piexif geocoder

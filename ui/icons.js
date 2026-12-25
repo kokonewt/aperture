@@ -42,10 +42,17 @@ const ICONS = {
   sliders: '<line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>',
 };
 
+const ICON_TEMPLATES = new Map();   // parsed once per name, then cloned (parsing markup per call is slow)
+
 function icon(name, cls) {
-  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  svg.setAttribute('viewBox', '0 0 24 24');
+  let tpl = ICON_TEMPLATES.get(name);
+  if (!tpl) {
+    tpl = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    tpl.setAttribute('viewBox', '0 0 24 24');
+    tpl.innerHTML = ICONS[name] || '';
+    ICON_TEMPLATES.set(name, tpl);
+  }
+  const svg = tpl.cloneNode(true);
   svg.setAttribute('class', 'icon' + (cls ? ' ' + cls : ''));
-  svg.innerHTML = ICONS[name] || '';
   return svg;
 }

@@ -5,6 +5,7 @@ All image work lives in core.py; this file wires the window, a small local
 media server (thumbnails, previews, fonts) and the API the page calls.
 """
 import ctypes as ct
+import hashlib
 import json
 import os
 import secrets
@@ -14,6 +15,8 @@ import threading
 import traceback
 import uuid
 from collections import OrderedDict
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor
+from concurrent.futures import wait as futures_wait
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
@@ -32,6 +35,8 @@ FONTS_DIR = Path(core.resource_path("resources/fonts"))
 
 PREVIEW_MAX = 1100      # px, long side of live previews
 VIEWER_MAX = 2600       # px, long side of the full-screen viewer image
+EXPORT_WORKERS = 4      # parallel full-size renders (~250 MB each at 20 MP)
+THUMB_CACHE_MAX = 8000  # files kept in the on-disk thumbnail cache (pruned to 3/4 at startup)
 FOLDER_POLL_S = 1.5
 SD_POLL_S = 2.5
 
@@ -78,7 +83,7 @@ class MediaServer:
     def __init__(self):
         self.token = secrets.token_urlsafe(24)
         self.thumbs = LRUBytes(1500)
-        self.views = LRUBytes(12)
+        self.views = LRUBytes(16)
         self.previews = LRUBytes(16)
         server = self
 
@@ -112,7 +117,53 @@ class MediaServer:
         return f"/thumb?t={self.token}&s={px}&v={int(mtime)}-{size}&p={quote(str(path))}"
 
     def view_url(self, path, mtime, size):
+        # The page appends &s=<px> to ask for the size it will actually show.
         return f"/view?t={self.token}&v={int(mtime)}-{size}&p={quote(str(path))}"
+
+    # On-disk thumbnail cache: decoding a camera JPEG costs ~70 ms even at 1/8 scale,
+    # so each thumbnail is made once and reused across views and launches.
+    @staticmethod
+    def thumb_cache_dir():
+        return Path(core.SETTINGS_DIR) / "thumbs"
+
+    def _thumb_bytes(self, path, version, px):
+        digest = hashlib.sha1(f"{os.path.normcase(str(path))}|{version}|{px}".encode("utf-8")).hexdigest()
+        cached = self.thumb_cache_dir() / digest[:2] / f"{digest}.jpg"
+        try:
+            return cached.read_bytes()
+        except OSError:
+            pass
+        body = core.encode_jpeg(core.make_thumbnail(path, px), quality=82)
+        try:
+            cached.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cached.with_name(f"{digest}.{threading.get_ident()}.tmp")
+            tmp.write_bytes(body)
+            os.replace(tmp, cached)
+        except OSError:
+            pass
+        return body
+
+    def prune_thumb_cache(self, limit=THUMB_CACHE_MAX):
+        """Drop the oldest cached thumbnails once the cache holds more than limit files."""
+        files = []
+        try:
+            with os.scandir(self.thumb_cache_dir()) as buckets:
+                for bucket in buckets:
+                    if bucket.is_dir():
+                        with os.scandir(bucket.path) as entries:
+                            files.extend((e.stat().st_mtime, e.path) for e in entries if e.is_file())
+        except OSError:
+            return 0
+        if len(files) <= limit:
+            return 0
+        files.sort()
+        doomed = files[:len(files) - limit * 3 // 4]
+        for _, file in doomed:
+            try:
+                os.remove(file)
+            except OSError:
+                pass
+        return len(doomed)
 
     def preview_url(self, key):
         return f"/preview?t={self.token}&k={key}"
@@ -175,15 +226,16 @@ class MediaServer:
             key = (str(path), version, px)
             body = self.thumbs.get(key)
             if body is None:
-                body = core.encode_jpeg(core.make_thumbnail(path, px), quality=82)
+                body = self._thumb_bytes(path, version, px)
                 self.thumbs.put(key, body)
             return self._send(handler, body, "image/jpeg", cache=True)
         if route == "/view":
-            key = (str(path), version)
+            px = max(400, min(VIEWER_MAX, int(query.get("s", [str(VIEWER_MAX)])[0] or VIEWER_MAX)))
+            key = (str(path), version, px)
             body = self.views.get(key)
             if body is None:
-                image = core.open_image_upright(path)
-                image.thumbnail((VIEWER_MAX, VIEWER_MAX), core.Image.Resampling.LANCZOS)
+                image = core.open_image_upright(path, max_side=px)
+                image.thumbnail((px, px), core.Image.Resampling.LANCZOS)
                 body = core.encode_jpeg(image, quality=90)
                 self.views.put(key, body)
             return self._send(handler, body, "image/jpeg", cache=True)
@@ -250,6 +302,12 @@ class Api:
         self._task_lock = threading.Lock()
         self._cancel = threading.Event()
         self._dropped = []
+        self._preview_lock = threading.Lock()   # one preview render at a time...
+        self._preview_gen = 0                   # ...and only the newest request is rendered
+        self._preview_gen_lock = threading.Lock()
+        self._prefetch_queue = []                # photos to decode ahead (next/previous)
+        self._prefetch_cv = threading.Condition()
+        threading.Thread(target=self._prefetch_worker, daemon=True, name="prefetch").start()
         self._normal_geometry = None
         self._maximized = False
 
@@ -488,6 +546,40 @@ class Api:
             return core.build_render_settings(self._settings, title=title)
 
     def render_preview(self, kind, paths, title=""):
+        """Render a live preview. Requests superseded while waiting return {"stale": True}.
+
+        pywebview runs each call on its own thread, so holding an arrow key would otherwise
+        render every photo passed over, all at once, fighting for the CPU.
+        """
+        with self._preview_gen_lock:
+            self._preview_gen += 1
+            gen = self._preview_gen
+        with self._preview_lock:
+            if gen != self._preview_gen:
+                return {"stale": True}
+            return self._render_preview(kind, paths, title)
+
+    def prefetch_previews(self, paths):
+        """Decode photos the user is likely to look at next into the preview source cache."""
+        with self._prefetch_cv:
+            self._prefetch_queue = [p for p in (paths or [])[:4] if isinstance(p, str)]
+            self._prefetch_cv.notify()
+
+    def _prefetch_worker(self):
+        while True:
+            with self._prefetch_cv:
+                while not self._prefetch_queue:
+                    self._prefetch_cv.wait()
+                path = self._prefetch_queue.pop(0)
+            if self._preview_lock.locked():      # a live preview is rendering: let it have the CPU
+                threading.Event().wait(0.05)
+            try:
+                if Path(path).is_file():
+                    core.load_preview_source(path, PREVIEW_MAX)
+            except Exception as e:
+                core.debug(f"prefetch failed for {path}: {e}")
+
+    def _render_preview(self, kind, paths, title):
         paths = [Path(p) for p in paths or [] if Path(p).is_file()]
         if not paths or (kind == "stitch" and len(paths) < 2):
             return None
@@ -528,24 +620,52 @@ class Api:
                 outputs.append(str(out_path))
                 report(1, 1)
             else:
-                for index, file in enumerate(files):
-                    if self._cancel.is_set():
-                        break
-                    report(index, len(files), file.name)
-                    try:
-                        image, out_path = core.render_ratio_image(file, settings)
-                        core.save_jpeg_with_metadata(image, out_path, file)
-                        outputs.append(str(out_path))
-                    except Exception as e:
-                        traceback.print_exc()
-                        failures.append(f"{file.name}: {e}")
-                report(len(files), len(files))
+                outputs = self._export_frames(files, settings, report, failures)
             return {"outputs": outputs, "failures": failures, "cancelled": self._cancel.is_set()}
 
         started = self._run_task("export", work)
         with self._settings_lock:
             started["recent_titles"] = list(self._settings["recent_titles"])
         return started
+
+    def _export_frames(self, files, settings, report, failures):
+        """Render and save framed copies on a few worker threads (Pillow releases the GIL while
+        decoding, resizing and encoding). Outputs keep the input order; cancelling stops new work."""
+        def export_one(file):
+            image, out_path = core.render_ratio_image(file, settings)
+            core.save_jpeg_with_metadata(image, out_path, file)
+            return str(out_path)
+
+        total = len(files)
+        workers = max(1, min(EXPORT_WORKERS, (os.cpu_count() or 2) // 2, total))
+        results = [None] * total
+        queue = iter(enumerate(files))
+        pending = {}
+        done = 0
+        report(0, total, files[0].name)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            def submit_next():
+                if self._cancel.is_set():
+                    return
+                item = next(queue, None)
+                if item is not None:
+                    pending[pool.submit(export_one, item[1])] = item
+            for _ in range(workers + 1):         # a little lookahead, never the whole batch in memory
+                submit_next()
+            while pending:
+                finished, _ = futures_wait(pending, return_when=FIRST_COMPLETED)
+                for future in finished:
+                    index, file = pending.pop(future)
+                    try:
+                        results[index] = future.result()
+                    except Exception as e:
+                        traceback.print_exc()
+                        failures.append(f"{file.name}: {e}")
+                    done += 1
+                    report(done, total, file.name)
+                    submit_next()
+        report(total, total)
+        return [r for r in results if r]
 
     def cancel_task(self):
         self._cancel.set()
@@ -767,6 +887,7 @@ def main():
     window.events.closed += lambda: stop.set()
 
     def start_watchers():
+        threading.Thread(target=server.prune_thumb_cache, daemon=True, name="prune-thumbs").start()
         threading.Thread(target=watch_folders, args=(api, stop), daemon=True, name="watch-folders").start()
         threading.Thread(target=watch_sd_card, args=(api, stop), daemon=True, name="watch-sd").start()
 

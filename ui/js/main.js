@@ -134,8 +134,7 @@ async function showExportsAndSelect(outputs) {
   if (paths.length && S.view === 'exports') {
     renderPanel();
     selectPaths(paths);
-    const tile = tiles.get(`exports|${paths[0]}`);
-    if (tile) tile.scrollIntoView({ block: 'nearest' });
+    revealPath(paths[0]);
   }
 }
 
@@ -243,7 +242,7 @@ function bindGlobalEvents() {
     const arrows = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
     if (arrows[e.key]) { e.preventDefault(); const shift = e.shiftKey; guardInfo().then(ok => ok && moveFocus(...arrows[e.key], shift)); return; }
     if (e.key === '[' || e.key === ']') { e.preventDefault(); stepCurrent(e.key === ']' ? 1 : -1); return; }
-    if (key === 'c' && !ctrl && S.ui.stage && isWorkView() && S.mode === 'frame') { S.ui.stage.root.classList.add('comparing'); return; }
+    if (key === 'c' && !ctrl && S.ui.stage && isWorkView() && S.mode === 'frame') { loadOriginal(); S.ui.stage.root.classList.add('comparing'); return; }
     if (e.key === ' ' || e.key === 'Enter') {
       e.preventDefault();
       const cur = currentItem();

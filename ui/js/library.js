@@ -58,7 +58,7 @@ const tiles = new Map();   // `${view}|${path}` -> tile element (kept so thumbna
 
 function renderPanel() {
   const inner = $('#panel-vt');
-  if (!isLibView()) { inner.replaceChildren(); S.ui.panelBody = null; return; }
+  if (!isLibView()) { inner.replaceChildren(); S.ui.panelBody = null; S.ui.grid = null; return; }
   const view = S.view, items = S.lists[view] || [];
   const tools = [];
   if (view === 'dropped') tools.push(h('button', { class: 'btn ghost', onClick: clearDropped, title: t('clear_list') }, t('clear_list')));
@@ -77,6 +77,10 @@ function renderPanel() {
       { value: 'done', label: t('filter_done') },
     ], S.filter, v => { S.filter = v; renderPanelBody(); renderPanelFoot(); if (!S.sel[view].size) renderCanvas(); }, 'small') : null);
   const body = h('div', { class: 'panel-body' });
+  let scrollFrame = 0;
+  body.addEventListener('scroll', () => { if (!scrollFrame) scrollFrame = requestAnimationFrame(() => { scrollFrame = 0; renderWindow(); }); }, { passive: true });
+  panelObserver.disconnect();
+  panelObserver.observe(body);
   body.addEventListener('click', onGridClick);
   body.addEventListener('dblclick', onGridDblClick);
   body.addEventListener('contextmenu', onGridContext);
@@ -98,26 +102,110 @@ function panelSubtitle(view, items) {
   return text ? h('div', { class: 'panel-sub' }, text) : null;
 }
 
+// ---------------------------------------------------------------------------
+// Virtualized grid: only rows within a screen of the viewport exist in the DOM, so resizing,
+// zooming, scrolling and view switches cost the same for 40 photos or 4,000.
+// ---------------------------------------------------------------------------
+const GRID_PAD = 3, GRID_GAP = 6;
+// Width changes re-layout the grid on the next frame (doing it inside the callback, or reacting to
+// height, would loop: the grid's height toggles the scrollbar).
+const panelObserver = new ResizeObserver(entries => {
+  const w = Math.round(entries[entries.length - 1].contentRect.width);
+  if (w === S.ui.panelBodyW) return;
+  S.ui.panelBodyW = w;
+  cancelAnimationFrame(S.ui.layoutFrame);
+  S.ui.layoutFrame = requestAnimationFrame(layoutGrid);
+});
+
 function renderPanelBody(enter = false) {
   const body = S.ui.panelBody;
   if (!body) return;
   const view = S.view;
   const items = visibleItems(view);
-  if (!items.length) { body.replaceChildren(renderPanelEmpty(view)); return; }
-  const grid = h('div', { class: 'grid' + (enter && S.ui.enterAnim ? ' enter' : '') });
-  const keep = new Set();
-  items.forEach((item, i) => {
-    const key = `${view}|${item.path}`;
-    keep.add(key);
+  if (!items.length) { S.ui.grid = null; body.replaceChildren(renderPanelEmpty(view)); return; }
+  const keep = new Set(items.map(i => `${view}|${i.path}`));
+  for (const key of [...tiles.keys()]) if (key.startsWith(view + '|') && !keep.has(key)) tiles.delete(key);
+  let g = S.ui.grid;
+  if (!g || g.view !== view || !body.contains(g.el)) {
+    g = S.ui.grid = { view, el: h('div', { class: 'grid' }), items, first: -1, last: -1, m: null };
+    body.replaceChildren(g.el);
+  }
+  g.items = items;
+  // The entrance stagger plays once per view entry, not for rows scrolled into view later.
+  if (enter && S.ui.enterAnim) {
+    g.el.classList.add('enter');
+    clearTimeout(g.enterTimer);
+    g.enterTimer = setTimeout(() => g.el.classList.remove('enter'), 800);
+  }
+  S.ui.enterAnim = false;
+  layoutGrid();
+}
+
+/** Column count and tile size, matching CSS repeat(auto-fill, minmax(tile, 1fr)). */
+function gridMetrics(g) {
+  const w = Math.max(0, g.el.clientWidth - GRID_PAD * 2);
+  const min = S.ui.tileSize || S.settings.tile_size || 112;
+  const cols = Math.max(1, Math.floor((w + GRID_GAP) / (min + GRID_GAP)));
+  const size = Math.max(1, (w - GRID_GAP * (cols - 1)) / cols);
+  return { cols, size, step: size + GRID_GAP };
+}
+
+function layoutGrid() {
+  const g = S.ui.grid;
+  if (!g || !g.el.isConnected) return;
+  g.m = gridMetrics(g);
+  const rows = Math.ceil(g.items.length / g.m.cols);
+  g.el.style.height = (rows ? GRID_PAD * 2 + rows * g.m.step - GRID_GAP : 0) + 'px';
+  g.first = g.last = -1;
+  renderWindow();
+}
+
+function renderWindow() {
+  const g = S.ui.grid, body = S.ui.panelBody;
+  if (!g || !g.m || !body) return;
+  const { cols, size, step } = g.m, n = g.items.length;
+  const top = body.scrollTop - g.el.offsetTop, vh = body.clientHeight || 600;
+  const rows = Math.ceil(n / cols);
+  const r0 = Math.max(0, Math.floor((top - vh - GRID_PAD) / step));
+  const r1 = Math.min(rows - 1, Math.floor((top + vh * 2 - GRID_PAD) / step));
+  const first = r0 * cols, last = Math.min(n - 1, (r1 + 1) * cols - 1);
+  if (first === g.first && last === g.last) return;
+  g.first = first; g.last = last;
+  const view = g.view, curPath = (currentItem(view) || {}).path;
+  const want = [];
+  for (let i = first; i <= last; i++) {
+    const item = g.items[i], key = `${view}|${item.path}`;
     let tile = tiles.get(key);
     if (!tile) { tile = makeTile(item); tiles.set(key, tile); }
-    updateTile(tile, item, view);
+    updateTile(tile, item, view, curPath);
+    const pos = `${GRID_PAD + (i % cols) * step}|${GRID_PAD + Math.floor(i / cols) * step}|${size}`;
+    if (tile._pos !== pos) {
+      tile._pos = pos;
+      Object.assign(tile.style, { left: GRID_PAD + (i % cols) * step + 'px', top: GRID_PAD + Math.floor(i / cols) * step + 'px', width: size + 'px', height: size + 'px' });
+    }
     if (i < 40) tile.style.setProperty('--i', i); else tile.style.removeProperty('--i');
-    grid.append(tile);
-  });
-  for (const key of [...tiles.keys()]) if (key.startsWith(view + '|') && !keep.has(key)) tiles.delete(key);
-  body.replaceChildren(grid);
-  S.ui.enterAnim = false;
+    want.push(tile);
+  }
+  // Keep DOM order = list order, moving as few nodes as possible.
+  const wanted = new Set(want);
+  for (const el of [...g.el.children]) if (!wanted.has(el)) el.remove();
+  let ref = g.el.firstChild;
+  for (const tile of want) {
+    if (tile === ref) { ref = ref.nextSibling; continue; }
+    g.el.insertBefore(tile, ref);
+  }
+}
+
+/** Scroll the list so a photo's tile is visible (it may not exist in the DOM yet). */
+function revealPath(path) {
+  const g = S.ui.grid, body = S.ui.panelBody;
+  if (!g || !g.m || !body) return;
+  const idx = g.items.findIndex(i => i.path === path);
+  if (idx < 0) return;
+  const y = g.el.offsetTop + GRID_PAD + Math.floor(idx / g.m.cols) * g.m.step;
+  if (y < body.scrollTop) body.scrollTop = y - GRID_PAD;
+  else if (y + g.m.size > body.scrollTop + body.clientHeight) body.scrollTop = y + g.m.size - body.clientHeight + GRID_PAD + 6;
+  renderWindow();
 }
 
 function renderPanelFoot() {
@@ -128,6 +216,7 @@ function renderPanelFoot() {
   const syncZoom = () => {
     zoom.style.setProperty('--pct', `${(zoom.value - 72) / 1.48}%`);
     document.documentElement.style.setProperty('--tile', zoom.value + 'px');
+    if (S.ui.tileSize !== Number(zoom.value)) { S.ui.tileSize = Number(zoom.value); layoutGrid(); }
   };
   zoom.addEventListener('input', syncZoom);
   zoom.addEventListener('change', () => setSetting({ tile_size: Number(zoom.value) }, { rerender: false, preview: false }));
@@ -158,25 +247,32 @@ function renderPanelEmpty(view) {
 }
 
 function makeTile(item) {
-  const img = h('img', { alt: '', decoding: 'async', loading: 'lazy' });
+  const img = h('img', { alt: '', decoding: 'async' });
   const tile = h('div', { class: 'tile', dataset: { path: item.path }, title: item.name },
-    img, h('div', { class: 'badges' }), h('div', { class: 'check' }, icon('check')), h('div', { class: 'name' }, item.name),
-    h('div', { class: 'broken-note' }, icon('alert'), t('cannot_read')));
+    img, h('div', { class: 'badges' }), h('div', { class: 'check' }, icon('check')), h('div', { class: 'name' }, item.name));
   img.addEventListener('load', () => { img.classList.add('loaded'); tile.classList.remove('broken'); });
-  img.addEventListener('error', () => tile.classList.add('broken'));
+  img.addEventListener('error', () => {
+    if (!tile.querySelector('.broken-note')) tile.append(h('div', { class: 'broken-note' }, icon('alert'), t('cannot_read')));
+    tile.classList.add('broken');
+  });
   img.src = item.thumb;
   tile._img = img;
   tile._thumb = item.thumb;
   return tile;
 }
 
-function updateTile(tile, item, view) {
+/** curPath: the canvas photo's path, worked out once by the caller (it costs a pass over the list). */
+function updateTile(tile, item, view, curPath = (currentItem(view) || {}).path) {
   if (tile._thumb !== item.thumb) { tile._thumb = item.thumb; tile._img.classList.remove('loaded'); tile._img.src = item.thumb; }
   tile._item = item;
   const sel = S.sel[view];
   const selected = sel.has(item.path);
   tile.classList.toggle('selected', selected);
-  tile.classList.toggle('current', selected && sel.size > 1 && (currentItem(view) || {}).path === item.path);
+  tile.classList.toggle('current', selected && sel.size > 1 && curPath === item.path);
+  // Badges don't depend on the selection: rebuild them only when what they show changes.
+  const sig = `${(item.exported || []).join(',')}|${S.settings.ratio}|${view === 'captures' ? item.has_raw : ''}|${S.settings.app_language}`;
+  if (tile._badgeSig === sig) return;
+  tile._badgeSig = sig;
   const badges = [];
   for (const r of item.exported || []) badges.push(h('span', { class: 'badge' + (r === S.settings.ratio ? ' done' : '') }, r));
   if (view === 'captures') badges.push(h('span', { class: 'badge' + (item.has_raw ? '' : ' warn') }, item.has_raw ? 'RAW' : t('jpg_only')));
@@ -184,11 +280,10 @@ function updateTile(tile, item, view) {
 }
 
 function refreshTileStates() {
-  const view = S.view;
-  for (const item of visibleItems(view)) {
-    const tile = tiles.get(`${view}|${item.path}`);
-    if (tile) updateTile(tile, item, view);
-  }
+  const g = S.ui.grid;
+  if (!g || g.view !== S.view) return;
+  const curPath = (currentItem(g.view) || {}).path;
+  for (const tile of g.el.children) if (tile._item) updateTile(tile, tile._item, g.view, curPath);   // detached tiles update when re-attached
 }
 
 // ---------------------------------------------------------------------------
@@ -293,25 +388,18 @@ function stepCurrent(delta) {
   renderToolbar();
   renderCanvas();
   if (S.mode === 'info' || !isWorkView()) renderInspector();
-  const tile = tiles.get(`${S.view}|${S.focus[S.view]}`);
-  if (tile) tile.scrollIntoView({ block: 'nearest' });
+  revealPath(S.focus[S.view]);
 }
 
 function moveFocus(dx, dy, extend) {
   const view = S.view, items = visibleItems(view);
   if (!items.length) return;
-  const grid = S.ui.panelBody && S.ui.panelBody.querySelector('.grid');
-  let cols = 1;
-  if (grid && grid.children.length > 1) {
-    const top = grid.children[0].offsetTop;
-    while (cols < grid.children.length && grid.children[cols].offsetTop === top) cols++;
-  }
+  const cols = S.ui.grid && S.ui.grid.m ? S.ui.grid.m.cols : 1;
   let idx = items.findIndex(i => i.path === S.focus[view]);
   idx = idx < 0 ? 0 : clamp(idx + dx + dy * cols, 0, items.length - 1);
   const path = items[idx].path;
   selectWithModifiers(path, { shiftKey: extend });
-  const tile = tiles.get(`${view}|${path}`);
-  if (tile) tile.scrollIntoView({ block: 'nearest' });
+  revealPath(path);
 }
 
 // ---------------------------------------------------------------------------
@@ -425,12 +513,14 @@ function bindPanelResizer() {
     handle.setPointerCapture(e.pointerId);
     app.classList.add('resizing');
     const startX = e.clientX, startW = S.settings.panel_width || 296;
-    let w = startW;
+    let w = startW, frame = 0;
     const move = ev => {
       w = clamp(startW + ev.clientX - startX, 220, 520);
-      app.style.setProperty('--panel-w-open', w + 'px');
+      // pointermove can fire several times a frame; lay out at most once per frame.
+      if (!frame) frame = requestAnimationFrame(() => { frame = 0; app.style.setProperty('--panel-w-open', w + 'px'); });
     };
     const up = () => {
+      if (frame) { cancelAnimationFrame(frame); frame = 0; app.style.setProperty('--panel-w-open', w + 'px'); }
       handle.removeEventListener('pointermove', move);
       handle.removeEventListener('pointerup', up);
       app.classList.remove('resizing');
