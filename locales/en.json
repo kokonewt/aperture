@@ -69,5 +69,9 @@
   "map_btn_apply": "Apply",
   "map_btn_cancel": "Cancel",
   "map_no_coords": "Please select a location on the map first.",
-  "map_search_error": "Could not find address: {address}"
+  "map_search_error": "Could not find address: {address}",
+  "settings_compress": "Compress Image",
+  "status_busy": "Still working - please wait for the current task to finish",
+  "status_processing": "Processing {current}/{total}: {name}",
+  "status_metadata_no_changes": "No changes to save"
 }
