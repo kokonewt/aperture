@@ -1,6 +1,6 @@
 import tkinter as tk
 from tkinterdnd2 import DND_FILES, TkinterDnD
-from tkinter import messagebox, filedialog
+from tkinter import messagebox, filedialog, ttk
 from tkinter import font as tk_font
 from PIL import Image, ImageTk, ImageFont, ImageDraw, ImageOps
 from pathlib import Path
@@ -64,6 +64,179 @@ def open_image_upright(path):
     if img.mode != "RGB":
         img = img.convert("RGB")
     return img
+
+def expand_dropped_paths(paths):
+    """Turn dropped/selected paths into image files; a folder contributes the images inside it."""
+    files = []
+    for raw in paths:
+        path = Path(raw)
+        if path.is_dir():
+            files.extend(sorted(list_files_with_ext(path, IMAGE_EXTENSIONS), key=lambda p: p.name.lower()))
+        elif path.is_file():
+            files.append(path)
+    return files
+
+def open_folder(path):
+    """Open a folder in Windows Explorer, creating it first if needed."""
+    try:
+        Path(path).mkdir(parents=True, exist_ok=True)
+        os.startfile(str(path))
+    except Exception as e:
+        messagebox.showerror("Open Folder", f"Could not open {path}:\n{e}")
+
+def send_to_recycle_bin(paths):
+    """Move files to the Windows Recycle Bin. Returns True if the shell reported success."""
+    paths = [str(Path(p).resolve()) for p in paths]
+    if sys.platform != "win32" or not paths:
+        return False
+    from ctypes import wintypes
+
+    class SHFILEOPSTRUCTW(ct.Structure):
+        _pack_ = 8 if ct.sizeof(ct.c_void_p) == 8 else 1  # shellapi.h packs it to 1 byte on 32-bit
+        _fields_ = [
+            ("hwnd", wintypes.HWND),
+            ("wFunc", wintypes.UINT),
+            ("pFrom", ct.c_void_p),
+            ("pTo", ct.c_void_p),
+            ("fFlags", ct.c_ushort),
+            ("fAnyOperationsAborted", wintypes.BOOL),
+            ("hNameMappings", ct.c_void_p),
+            ("lpszProgressTitle", wintypes.LPCWSTR),
+        ]
+
+    FO_DELETE = 3
+    FOF_NOCONFIRMATION = 0x0010
+    FOF_ALLOWUNDO = 0x0040
+    FOF_NOERRORUI = 0x0400
+    FOF_WANTNUKEWARNING = 0x4000  # warn instead of silently deleting if recycling isn't possible
+    # pFrom is a list of NUL-separated paths terminated by a double NUL.
+    joined = "\0".join(paths) + "\0\0"
+    buffer = (ct.c_wchar * len(joined))(*joined)
+    op = SHFILEOPSTRUCTW(
+        hwnd=None, wFunc=FO_DELETE, pFrom=ct.cast(buffer, ct.c_void_p), pTo=None,
+        fFlags=FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_WANTNUKEWARNING,
+    )
+    try:
+        result = ct.windll.shell32.SHFileOperationW(ct.byref(op))
+    except Exception as e:
+        print(f"Recycle Bin error: {e}")
+        return False
+    return result == 0 and not op.fAnyOperationsAborted
+
+def _candidate_drive_roots():
+    """Root folders of local drives that could hold an SD card (skips network/CD drives and C:)."""
+    if sys.platform != "win32":
+        return []
+    kernel32 = ct.windll.kernel32
+    system_drive = os.environ.get("SystemDrive", "C:").upper()
+    roots = []
+    mask = kernel32.GetLogicalDrives()
+    for i in range(26):
+        if not mask & (1 << i):
+            continue
+        root_path = f"{chr(65 + i)}:\\"
+        if root_path[:2] == system_drive:
+            continue
+        DRIVE_REMOVABLE, DRIVE_FIXED = 2, 3
+        if kernel32.GetDriveTypeW(root_path) in (DRIVE_REMOVABLE, DRIVE_FIXED):
+            roots.append(Path(root_path))
+    return roots
+
+def find_sd_card_folder():
+    """Find the camera folder: SD_CARD_PATH if present, else DCIM/<same folder> on any drive.
+
+    Card readers don't always get the same drive letter, so a hardcoded F: often fails.
+    """
+    if SD_CARD_PATH.is_dir():
+        return SD_CARD_PATH
+    old_mode = None
+    if sys.platform == "win32":
+        # Don't let an empty card-reader slot pop up a "No disk" system dialog.
+        SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX = 0x0001, 0x8000
+        old_mode = ct.windll.kernel32.SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX)
+    try:
+        for drive_root in _candidate_drive_roots():
+            candidate = drive_root / "DCIM" / SD_CARD_PATH.name
+            try:
+                if candidate.is_dir():
+                    return candidate
+            except OSError:
+                continue
+    finally:
+        if old_mode is not None:
+            ct.windll.kernel32.SetErrorMode(old_mode)
+    return None
+
+# Callbacks run after new output images are written (e.g. to update explorer badges).
+output_listeners = []
+
+def notify_outputs_changed():
+    for callback in output_listeners:
+        try:
+            callback()
+        except Exception as e:
+            print(f"Output listener error: {e}")
+
+class Tooltip:
+    """Hover tooltip. `text` may be a callable so it follows language changes."""
+
+    def __init__(self, widget, text, delay=550):
+        self.widget = widget
+        self.text = text
+        self.delay = delay
+        self._after_id = None
+        self._tip = None
+        # Composite buttons (modern_button) expose their sub-widgets as `.parts`.
+        self._widgets = list(getattr(widget, "parts", None) or [widget])
+        for w in self._widgets:
+            w.bind("<Enter>", self._schedule, add="+")
+            w.bind("<Leave>", self._on_leave, add="+")
+            w.bind("<ButtonPress>", self._hide, add="+")
+
+    def _schedule(self, _event=None):
+        if self._tip is not None:
+            return  # already showing; the pointer just moved between parts
+        self._cancel()
+        self._after_id = self.widget.after(self.delay, self._show)
+
+    def _on_leave(self, event):
+        try:
+            still_inside = event.widget.winfo_containing(event.x_root, event.y_root) in self._widgets
+        except (tk.TclError, KeyError):
+            still_inside = False
+        if not still_inside:
+            self._hide()
+
+    def _cancel(self):
+        if self._after_id is not None:
+            self.widget.after_cancel(self._after_id)
+            self._after_id = None
+
+    def _show(self):
+        self._after_id = None
+        text = self.text() if callable(self.text) else self.text
+        if not text or self._tip is not None or not self.widget.winfo_exists():
+            return
+        tip = tk.Toplevel(self.widget)
+        tip.wm_overrideredirect(True)
+        tip.attributes("-topmost", True)
+        tk.Label(tip, text=text, bg="#111111", fg="#e6e6e6", font=FONT_SMALL, justify="left",
+                 padx=8, pady=4, relief="solid", bd=1, wraplength=320).pack()
+        tip.update_idletasks()
+        x = self.widget.winfo_rootx() + 10
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
+        # Keep it on screen (the explorer sits at the right edge).
+        x = max(0, min(x, self.widget.winfo_screenwidth() - tip.winfo_reqwidth() - 8))
+        if y + tip.winfo_reqheight() > self.widget.winfo_screenheight():
+            y = self.widget.winfo_rooty() - tip.winfo_reqheight() - 6
+        tip.geometry(f"+{x}+{y}")
+        self._tip = tip
+
+    def _hide(self, _event=None):
+        self._cancel()
+        if self._tip is not None:
+            self._tip.destroy()
+            self._tip = None
 
 def dark_title_bar(window):
     window.update()
@@ -161,7 +334,25 @@ BUILTIN_TRANSLATIONS = {
         "map_search_error": "Could not find address: {address}",
         "status_busy": "Still working - please wait for the current task to finish",
         "status_processing": "Processing {current}/{total}: {name}",
-        "status_metadata_no_changes": "No changes to save"
+        "status_metadata_no_changes": "No changes to save",
+        "explorer_open_output": "Output",
+        "btn_open_captures": "Captures",
+        "explorer_select": "Select \u25be",
+        "select_all": "All  (Ctrl+A)",
+        "select_unprocessed": "Not processed at current ratio",
+        "select_none": "None  (Esc)",
+        "recent_titles_empty": "No recent titles",
+        "recent_titles_clear": "Clear history",
+        "tip_mode_ratio": "Ratio mode - pad photos to the selected ratio (Ctrl+1)",
+        "tip_mode_stitch": "Stitch mode - stack several photos into one image (Ctrl+2)",
+        "tip_mode_edit": "Edit mode - change shooting details and location (Ctrl+3)",
+        "tip_transfer": "Copy new JPGs and their NEFs from the SD card",
+        "tip_match": "Move NEFs that no longer have a JPG to the Recycle Bin",
+        "tip_captures": "Open the camera folder",
+        "tip_refresh": "Reload the list (F5). New exports also appear automatically.",
+        "tip_output": "Open the output folder (Edited/Bordered)",
+        "tip_process_selected": "Process the selected images (Ctrl+Enter)",
+        "tip_recent_titles": "Pick a recently used title"
     },
     "JP": {
         "title_ratio": "白枠",
@@ -238,7 +429,25 @@ BUILTIN_TRANSLATIONS = {
         "metadata_latitude": "緯度",
         "metadata_longitude": "経度",
         "metadata_altitude": "高度",
-        "metadata_category": "カテゴリタグ"
+        "metadata_category": "カテゴリタグ",
+        "explorer_open_output": "出力",
+        "btn_open_captures": "撮影フォルダ",
+        "explorer_select": "選択 \u25be",
+        "select_all": "すべて  (Ctrl+A)",
+        "select_unprocessed": "現在の比率で未処理",
+        "select_none": "なし  (Esc)",
+        "recent_titles_empty": "履歴なし",
+        "recent_titles_clear": "履歴を消去",
+        "tip_mode_ratio": "白枠モード - 選択した比率に余白を追加 (Ctrl+1)",
+        "tip_mode_stitch": "結合モード - 複数の写真を縦に並べて1枚に (Ctrl+2)",
+        "tip_mode_edit": "編集モード - 撮影情報と位置情報を編集 (Ctrl+3)",
+        "tip_transfer": "SDカードから新しいJPGと対応するNEFをコピー",
+        "tip_match": "対応するJPGがないNEFをごみ箱へ移動",
+        "tip_captures": "撮影フォルダを開く",
+        "tip_refresh": "一覧を再読み込み (F5)。新しい画像は自動で表示されます。",
+        "tip_output": "出力フォルダを開く (Edited/Bordered)",
+        "tip_process_selected": "選択した画像を処理 (Ctrl+Enter)",
+        "tip_recent_titles": "最近使ったタイトルを選択"
     }
 }
 
@@ -456,18 +665,31 @@ def modern_button(parent, text, command, icon=None):
                        bg="#3a3a3a", fg="white", padx=10, pady=6, cursor="hand2")
     txt_lbl.pack(side="left", padx=(2, 8))
 
-    def hover(e): btn_frame.config(bg="#4a4a4a")
-    def leave(e): btn_frame.config(bg="#3a3a3a")
-    def press(e): btn_frame.config(bg="#2e2e2e")
-    def release(e): btn_frame.config(bg="#4a4a4a"); command()
+    parts = [btn_frame, txt_lbl] + ([icon_lbl] if icon else [])
 
-    for w in (btn_frame, txt_lbl):
+    def paint(color):
+        for w in parts:
+            w.config(bg=color)
+
+    def hover(e): paint("#4a4a4a")
+    def leave(e): paint("#3a3a3a")
+    def press(e): paint("#2e2e2e")
+
+    def release(e):
+        paint("#4a4a4a")
+        # Like a normal button: dragging off before releasing cancels the click.
+        if e.widget.winfo_containing(e.x_root, e.y_root) in parts:
+            command()
+
+    # The icon is clickable too (it used to ignore clicks).
+    for w in parts:
         w.bind("<Enter>", hover)
         w.bind("<Leave>", leave)
         w.bind("<ButtonPress-1>", press)
         w.bind("<ButtonRelease-1>", release)
 
     btn_frame.txt_lbl = txt_lbl
+    btn_frame.parts = parts
     return btn_frame
 
 class ToggleSwitch(tk.Canvas):
@@ -881,6 +1103,7 @@ def show_preview_window(image, output_path, original_filename, source_path=None,
             messagebox.showerror("Save Error", f"Could not save {Path(output_path).name}:\n{e}", parent=preview)
             return
         status_label.config(text="Image saved!")
+        notify_outputs_changed()
         finish(True)
 
     def on_decline():
@@ -959,10 +1182,12 @@ def is_busy():
     return _task_state["running"] or preview_session_active()
 
 def run_in_background(work, on_done):
-    """Run work(report) on a worker thread; report(text) updates the status label.
+    """Run work(report) on a worker thread.
 
-    on_done(result, error) is called on the Tk main thread. Worker code must not touch
-    Tk widgets or variables directly, so callers snapshot settings before starting.
+    report(text, fraction=None) updates the status label and, when a 0-1 fraction is
+    given, the progress bar. on_done(result, error) is called on the Tk main thread.
+    Worker code must not touch Tk widgets or variables directly, so callers snapshot
+    settings before starting.
     """
     if _task_state["running"]:
         status_label.config(text=tr("status_busy"))
@@ -970,9 +1195,12 @@ def run_in_background(work, on_done):
     _task_state["running"] = True
     events = queue.Queue()
 
+    def report(text, fraction=None):
+        events.put(("status", text, fraction))
+
     def runner():
         try:
-            result = work(lambda text: events.put(("status", text)))
+            result = work(report)
             events.put(("done", result, None))
         except Exception as e:
             traceback.print_exc()
@@ -984,8 +1212,11 @@ def run_in_background(work, on_done):
                 event = events.get_nowait()
                 if event[0] == "status":
                     status_label.config(text=event[1])
+                    if event[2] is not None:
+                        show_progress(event[2])
                     continue
                 _task_state["running"] = False
+                hide_progress()
                 on_done(event[1], event[2])
                 return
         except queue.Empty:
@@ -1004,22 +1235,24 @@ def get_ratio_settings():
     except NameError:
         selected_ratio = "4:5"
 
-    ratio_map = {
-        "4:5": 4 / 5,
-        "1.91:1": 1.91,
-        "16:9": 16 / 9,
-        "1:1": 1.0,
-    }
-
-    ratio_suffix_map = {
-        "4:5": "_45",
-        "1.91:1": "_1191",
-        "16:9": "_169",
-        "1:1": "_11",
-    }
-    if selected_ratio not in ratio_map:
+    if selected_ratio not in RATIO_VALUES:
         selected_ratio = "4:5"
-    return selected_ratio, ratio_map[selected_ratio], ratio_suffix_map[selected_ratio]
+    return selected_ratio, RATIO_VALUES[selected_ratio], RATIO_SUFFIXES[selected_ratio]
+
+RATIO_VALUES = {
+    "4:5": 4 / 5,
+    "1.91:1": 1.91,
+    "16:9": 16 / 9,
+    "1:1": 1.0,
+}
+
+# Output filename suffix per ratio, e.g. DSC_0101_45.JPG
+RATIO_SUFFIXES = {
+    "4:5": "_45",
+    "1.91:1": "_1191",
+    "16:9": "_169",
+    "1:1": "_11",
+}
 
 
 def compress_short_side(image, target_short_side=1080):
@@ -1614,7 +1847,8 @@ def render_stitch(filepaths, settings):
 
 
 def _existing_files(filepaths):
-    return [Path(f) for f in filepaths if Path(f).is_file()]
+    # Folders are expanded to the images inside them, so a whole export folder can be dropped.
+    return expand_dropped_paths(filepaths)
 
 
 def _format_failures(failures, limit=15):
@@ -1636,6 +1870,8 @@ def process_images(filepaths):
         return
 
     settings = collect_render_settings()
+    if settings["include_details"]:
+        remember_title(settings["custom_title"])
 
     if show_preview.get():
         def make_job(file):
@@ -1652,7 +1888,7 @@ def process_images(filepaths):
     def work(report):
         processed, failures = 0, []
         for index, file in enumerate(files, 1):
-            report(progress_template.format(current=index, total=total, name=file.name))
+            report(progress_template.format(current=index, total=total, name=file.name), (index - 1) / total)
             try:
                 image, out_path = render_ratio_image(file, settings)
                 save_jpeg_with_metadata(image, out_path, file)
@@ -1671,8 +1907,11 @@ def process_images(filepaths):
         text = tr("status_processed_images").format(count=processed)
         if failures:
             text = f"{text} - {len(failures)} failed"
-            messagebox.showwarning("Some images failed", _format_failures(failures))
         status_label.config(text=text)
+        if processed:
+            notify_outputs_changed()
+        if failures:
+            messagebox.showwarning("Some images failed", _format_failures(failures))
 
     status_label.config(text="Processing...")
     run_in_background(work, done)
@@ -1739,6 +1978,7 @@ def process_stitch(filepaths):
             status_label.config(text="Error: Stitching failed")
             return
         status_label.config(text=tr("status_image_stitched"))
+        notify_outputs_changed()
 
     status_label.config(text="Stitching...")
     run_in_background(work, done)
@@ -1760,30 +2000,46 @@ def match_nefs():
         status_label.config(text=f"Deleted 0 NEFs, kept {kept}")
         return
 
-    # Deleting RAW files is permanent, so always confirm (and shout if it would delete everything).
+    # Always confirm (and shout if it would remove everything). Files go to the Recycle Bin
+    # so an accidental click can be undone.
     warning = (
-        f"Permanently delete {len(orphans)} NEF file(s) that have no matching JPG in\n{WORK_DIR}?\n\n"
-        f"{kept} NEF(s) with a matching JPG will be kept.\nThis cannot be undone."
+        f"Move {len(orphans)} NEF file(s) that have no matching JPG in\n{WORK_DIR}\nto the Recycle Bin?\n\n"
+        f"{kept} NEF(s) with a matching JPG will be kept."
     )
     if kept == 0:
-        warning = f"WARNING: this deletes ALL {len(orphans)} NEFs - no matching JPGs were found.\n\n" + warning
+        warning = f"WARNING: this removes ALL {len(orphans)} NEFs - no matching JPGs were found.\n\n" + warning
     if not messagebox.askyesno("Match NEFs", warning, icon="warning", default="no"):
         status_label.config(text="Match NEFs cancelled")
         return
 
-    deleted, failures = 0, []
-    for nef in orphans:
-        try:
-            nef.unlink()
-            deleted += 1
-        except OSError as e:
-            failures.append(f"{nef.name}: {e}")
+    status_label.config(text=f"Moving {len(orphans)} NEFs to the Recycle Bin...")
+    root.update_idletasks()
+    failures = []
+    if send_to_recycle_bin(orphans):
+        action = "Moved to Recycle Bin"
+    else:
+        if not messagebox.askyesno(
+            "Match NEFs",
+            "The NEFs could not be moved to the Recycle Bin.\n\nDelete them permanently instead?",
+            icon="warning", default="no",
+        ):
+            status_label.config(text="Match NEFs cancelled")
+            return
+        action = "Deleted"
+        for nef in orphans:
+            if not nef.exists():
+                continue  # the Recycle Bin already took it before failing on another file
+            try:
+                nef.unlink()
+            except OSError as e:
+                failures.append(f"{nef.name}: {e}")
 
-    summary = f"Deleted {deleted}, kept {kept}"
+    removed = sum(1 for nef in orphans if not nef.exists())
+    summary = f"{action}: {removed}, kept {kept}"
     if failures:
         summary += f"\n\nCould not delete {len(failures)}:\n" + _format_failures(failures)
     messagebox.showinfo("Match NEFs", summary)
-    status_label.config(text=f"Deleted {deleted} NEFs, kept {kept}")
+    status_label.config(text=f"{action}: {removed} NEFs, kept {kept}")
 
 # --- Move NEFs ---
 def move_nefs():
@@ -1809,12 +2065,16 @@ def transfer_from_sd():
     status_label.config(text="Analyzing local files...")
     root.update_idletasks()
 
-    sd_card_path = SD_CARD_PATH
     dest_dir = WORK_DIR
     nefs_dest_dir = NEF_DIR
 
-    if not sd_card_path.exists():
-        messagebox.showerror("Error", f"SD card path not found: {sd_card_path}\n\nPlease ensure your SD card is connected and the path is correct.")
+    sd_card_path = find_sd_card_folder()
+    if sd_card_path is None:
+        messagebox.showerror(
+            "SD Card Not Found",
+            f"Couldn't find DCIM\\{SD_CARD_PATH.name} on {SD_CARD_PATH.drive} or any other drive.\n\n"
+            "Please make sure your SD card is connected.",
+        )
         status_label.config(text="SD card not found")
         return
 
@@ -1850,7 +2110,8 @@ def transfer_from_sd():
         f"New JPGs: {len(jpgs_to_transfer)}\n"
         f"Matching NEFs: {len(nefs_to_transfer)}\n\n"
         f"From: {newest_local_jpg_name or 'start'}\n"
-        f"To: {jpgs_to_transfer[-1].name}"
+        f"To: {jpgs_to_transfer[-1].name}\n\n"
+        f"Card: {sd_card_path}"
     )
     if not proceed:
         status_label.config(text="Transfer cancelled")
@@ -1861,10 +2122,20 @@ def transfer_from_sd():
         failures = []
         jobs = [(f, dest_dir, "JPGs", len(jpgs_to_transfer)) for f in jpgs_to_transfer]
         jobs += [(f, nefs_dest_dir, "NEFs", len(nefs_to_transfer)) for f in nefs_to_transfer]
+        # Progress by bytes: NEFs are several times larger than JPGs.
+        sizes = []
+        for source, *_ in jobs:
+            try:
+                sizes.append(source.stat().st_size)
+            except OSError:
+                sizes.append(0)
+        total_bytes = max(1, sum(sizes))
+        copied_bytes = 0
         done_by_kind = {"JPGs": 0, "NEFs": 0}
-        for source, target_dir, kind, kind_total in jobs:
+        for (source, target_dir, kind, kind_total), size in zip(jobs, sizes):
             done_by_kind[kind] += 1
-            report(f"Transferring {kind}: {done_by_kind[kind]}/{kind_total}...")
+            report(f"Transferring {kind}: {done_by_kind[kind]}/{kind_total}...", copied_bytes / total_bytes)
+            copied_bytes += size
             try:
                 shutil.copy2(str(source), target_dir / source.name)
                 if kind == "JPGs":
@@ -2063,12 +2334,56 @@ def load_settings():
             # Load stamp font
             if settings.get("detail_font") in DETAIL_FONTS:
                 select_detail_font(settings["detail_font"])
+
+            # Recent custom titles
+            titles = settings.get("recent_titles")
+            if isinstance(titles, list):
+                recent_titles[:] = [str(t) for t in titles if str(t).strip()][:MAX_RECENT_TITLES]
+                rebuild_recent_titles_menu()
+
+            # Last mode and window placement
+            if settings.get("mode") in ("ratio", "stitch", "edit"):
+                set_app_mode(settings["mode"])
+            restore_window_geometry(settings.get("window_geometry"), settings.get("window_zoomed", False))
         except Exception as e:
             print(f"Error loading settings: {e}")
+
+_window_state = {"normal_geometry": None}
+
+def restore_window_geometry(geometry, zoomed=False):
+    """Re-apply a saved window size/position if it still fits on the (virtual) screen."""
+    # Tk reports positions as "+x+y"; x/y are negative ("+-1912") on a monitor left of/above the primary.
+    match = re.fullmatch(r"(\d+)x(\d+)\+(-?\d+)\+(-?\d+)", str(geometry or ""))
+    if match:
+        width, height, x, y = (int(v) for v in match.groups())
+        if sys.platform == "win32":
+            metrics = ct.windll.user32.GetSystemMetrics
+            # Virtual screen covers all monitors: SM_X/Y/CX/CYVIRTUALSCREEN
+            left, top, span_w, span_h = metrics(76), metrics(77), metrics(78), metrics(79)
+        else:
+            left, top, span_w, span_h = 0, 0, root.winfo_screenwidth(), root.winfo_screenheight()
+        fits = (width >= 750 and height >= 580 and width <= span_w and height <= span_h
+                and left - 50 <= x <= left + span_w - 200 and top - 10 <= y <= top + span_h - 100)
+        if fits:
+            restored = f"{width}x{height}+{x}+{y}"
+            root.geometry(restored)
+            _window_state["normal_geometry"] = restored
+    if zoomed:
+        root.after(0, lambda: root.state("zoomed"))
+
+def current_window_geometry():
+    """Normal (un-maximized) geometry, so a maximized window still restores to a sensible size."""
+    try:
+        if root.state() == "normal":
+            _window_state["normal_geometry"] = root.geometry()
+        return _window_state["normal_geometry"] or root.geometry(), root.state() == "zoomed"
+    except tk.TclError:
+        return _window_state["normal_geometry"], False
 
 def save_settings():
     """Save settings to JSON file."""
     try:
+        window_geometry, window_zoomed = current_window_geometry()
         settings = {
             "selected_details": {key: var.get() for key, var in selected_details.items()},
             "show_preview": show_preview.get(),
@@ -2081,6 +2396,10 @@ def save_settings():
             "font_size_left": font_size_left.get(),
             "padding_percent": padding_percent.get(),
             "detail_font": selected_detail_font,
+            "recent_titles": list(recent_titles),
+            "mode": mode_var.get(),
+            "window_geometry": window_geometry,
+            "window_zoomed": window_zoomed,
         }
 
         # Write to a temp file and swap it in, so a crash mid-write can't corrupt settings.
@@ -2350,6 +2669,8 @@ def create_mode_button(parent, mode, icon, text_key):
 create_mode_button(mode_button_row, "ratio", ratio_icon, "mode_ratio")
 create_mode_button(mode_button_row, "stitch", stitch_icon, "mode_stitch")
 create_mode_button(mode_button_row, "edit", edit_icon, "mode_edit")
+for _mode in ("ratio", "stitch", "edit"):
+    Tooltip(mode_button_widgets[_mode], lambda m=_mode: tr(f"tip_mode_{m}"))
 
 # --- Drop Zone ---
 drop_frame, drop_label, drop_inner = create_drop_zone(center_frame, tr("drop_hint"), icon=tray_icon)
@@ -2704,6 +3025,7 @@ def build_metadata_editor(parent):
 
     frame.load_image = load_image
     frame.clear_form = clear_form
+    frame.apply_current = apply_current
     return frame
 
 
@@ -2787,6 +3109,45 @@ title_entry = tk.Entry(title_input_frame, textvariable=custom_title_var, font=FO
                        bg="#2b2b2b", fg="#e6e6e6", insertbackground="#ffd900", relief="flat", bd=1)
 title_entry.pack(side="left", fill="x", expand=True)
 
+# Recently used titles (most recent first), so place names don't need retyping.
+MAX_RECENT_TITLES = 12
+recent_titles = []
+
+recent_titles_btn = tk.Menubutton(
+    title_input_frame, text="\u25be", font=FONT_SMALL, bg="#3a3a3a", fg="#e6e6e6",
+    activebackground="#4a4a4a", activeforeground="#ffd900", relief="ridge", bd=1, cursor="hand2", padx=6,
+)
+recent_titles_menu = tk.Menu(recent_titles_btn, tearoff=0, bg="#3a3a3a", fg="white",
+                             activebackground="#4a4a4a", activeforeground="white", font=FONT_NORMAL)
+recent_titles_btn["menu"] = recent_titles_menu
+recent_titles_btn.pack(side="left", padx=(6, 0))
+
+def rebuild_recent_titles_menu():
+    recent_titles_menu.delete(0, "end")
+    if not recent_titles:
+        recent_titles_menu.add_command(label=tr("recent_titles_empty"), state="disabled")
+        return
+    for title in recent_titles:
+        recent_titles_menu.add_command(label=title, command=lambda t=title: custom_title_var.set(t))
+    recent_titles_menu.add_separator()
+    recent_titles_menu.add_command(label=tr("recent_titles_clear"), command=clear_recent_titles)
+
+def remember_title(title):
+    title = (title or "").strip()
+    if not title:
+        return
+    if title in recent_titles:
+        recent_titles.remove(title)
+    recent_titles.insert(0, title)
+    del recent_titles[MAX_RECENT_TITLES:]
+    rebuild_recent_titles_menu()
+
+def clear_recent_titles():
+    recent_titles.clear()
+    rebuild_recent_titles_menu()
+
+rebuild_recent_titles_menu()
+
 clear_title_btn = tk.Button(title_input_frame, text=tr("clear"), command=lambda: custom_title_var.set(""),
                             font=FONT_SMALL, bg="#3a3a3a", fg="#888888", relief="ridge", bd=1, cursor="hand2")
 clear_title_btn.pack(side="left", padx=(8, 0))
@@ -2800,6 +3161,19 @@ btn_transfer.grid(row=0, column=0, padx=8)
 
 btn_match = modern_button(button_row, tr("btn_match_nefs"), match_nefs, icon=match_icon)
 btn_match.grid(row=0, column=1, padx=8)
+
+def open_captures_folder():
+    if require_root_dir():
+        open_folder(WORK_DIR)
+
+captures_icon = load_icon("folder.png")  # module-level so Tk's image isn't garbage-collected
+btn_captures = modern_button(button_row, tr("btn_open_captures"), open_captures_folder, icon=captures_icon)
+btn_captures.grid(row=0, column=2, padx=8)
+
+Tooltip(btn_transfer, lambda: tr("tip_transfer"))
+Tooltip(btn_match, lambda: tr("tip_match"))
+Tooltip(btn_captures, lambda: tr("tip_captures"))
+Tooltip(recent_titles_btn, lambda: tr("tip_recent_titles"))
 
 def build_explorer_panel(parent):
     """Build the explorer panel directly in the main window."""
@@ -2880,7 +3254,18 @@ def build_explorer_panel(parent):
                             font=FONT_NORMAL, bg="#3a3a3a", fg="white",
                             relief="ridge", bd=1, cursor="hand2")
     refresh_btn.pack(side="left", padx=4, pady=4)
-    
+
+    def open_output_folder():
+        if require_root_dir():
+            open_folder(OUTPUT_DIR)
+
+    output_btn = tk.Button(nav_frame, text=tr("explorer_open_output"), command=open_output_folder,
+                           font=FONT_NORMAL, bg="#3a3a3a", fg="white",
+                           relief="ridge", bd=1, cursor="hand2")
+    output_btn.pack(side="left", padx=4, pady=4)
+    Tooltip(refresh_btn, lambda: tr("tip_refresh"))
+    Tooltip(output_btn, lambda: tr("tip_output"))
+
     # --- Limit selector frame ---
     limit_frame = tk.Frame(parent, bg="#1a1a1a")
     limit_frame.pack(fill="x", padx=8, pady=4)
@@ -3041,6 +3426,7 @@ def build_explorer_panel(parent):
         state["info_frame"].config(bg=bg)
         state["filename"].config(bg=bg, fg="#ffd900")
         state["details"].config(bg=bg, fg=details_fg)
+        state["badge"].config(bg=bg)
 
     def set_thumbnail_selected(index, is_selected):
         thumb_state = thumbnail_states.get(index)
@@ -3053,7 +3439,7 @@ def build_explorer_panel(parent):
             selected_indices.discard(index)
         apply_thumbnail_style(thumb_state)
 
-    def clear_selection():
+    def clear_selection(reset_form=True):
         """Clear explorer selection and reset thumbnail highlight state."""
         nonlocal last_clicked_index
         selected_indices.clear()
@@ -3062,8 +3448,97 @@ def build_explorer_panel(parent):
             state["selected"] = False
             apply_thumbnail_style(state)
         update_selection_label()
-        if is_edit_mode() and hasattr(edit_frame, "clear_form"):
+        if reset_form and is_edit_mode() and hasattr(edit_frame, "clear_form"):
             edit_frame.clear_form()
+
+    def select_all():
+        if is_edit_mode() or not thumbnail_states:
+            return
+        for idx in thumbnail_states:
+            set_thumbnail_selected(idx, True)
+        update_selection_label()
+
+    def select_unprocessed():
+        """Select images with no output yet at the currently selected ratio."""
+        if is_edit_mode():
+            return
+        current_ratio = get_ratio_settings()[0]
+        for idx, state in thumbnail_states.items():
+            set_thumbnail_selected(idx, current_ratio not in state.get("processed", []))
+        update_selection_label()
+
+    # --- "Already processed" badges, based on files in the output (Bordered) folder ---
+    def scan_output_stems():
+        if not APP_ROOT_DIR:
+            return set()
+        return {p.stem.lower() for p in list_files_with_ext(OUTPUT_DIR, JPEG_EXTENSIONS)}
+
+    def processed_ratios(img_path, output_stems):
+        base = img_path.stem.lower()
+        return [
+            label for label, suffix in RATIO_SUFFIXES.items()
+            if any(f"{base}{suffix}{variant}" in output_stems for variant in ("", "_stamped", "_cmp", "_stamped_cmp"))
+        ]
+
+    def refresh_badges():
+        output_stems = scan_output_stems()
+        for idx, state in thumbnail_states.items():
+            if idx >= len(image_file_paths) or not state["badge"].winfo_exists():
+                continue
+            ratios = processed_ratios(image_file_paths[idx], output_stems)
+            state["processed"] = ratios
+            state["badge"].config(text=("\u2713 " + "  ".join(ratios)) if ratios else "")
+
+    output_listeners.append(refresh_badges)
+
+    # --- Auto-refresh: pick up new exports (e.g. from Lightroom) without pressing Refresh ---
+    FOLDER_POLL_MS = 2000
+    folder_watch = {"edited_seen": None, "edited_applied": None, "output_seen": None}
+
+    def folder_signature(directory):
+        """Cheap fingerprint of the image files in a folder (names, sizes, mtimes)."""
+        if not directory:
+            return None
+        items = []
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if entry.is_file() and os.path.splitext(entry.name)[1].lower() in IMAGE_EXTENSIONS:
+                        info = entry.stat()  # served from the directory listing on Windows
+                        items.append((entry.name, info.st_mtime_ns, info.st_size))
+        except OSError:
+            return None
+        return frozenset(items)
+
+    def poll_folders():
+        try:
+            if not is_task_running():
+                edited_dir = get_edited_dir()
+                signature = folder_signature(edited_dir)
+                # Only react once the folder has been stable for one poll, so a batch export
+                # that is still being written triggers a single rebuild at the end.
+                if (signature is not None and signature == folder_watch["edited_seen"]
+                        and signature != folder_watch["edited_applied"]):
+                    refresh_thumbnails(force_refresh=True)
+                folder_watch["edited_seen"] = signature
+
+                output_signature = folder_signature(OUTPUT_DIR) if APP_ROOT_DIR else None
+                if output_signature != folder_watch["output_seen"]:
+                    folder_watch["output_seen"] = output_signature
+                    refresh_badges()
+        except tk.TclError:
+            return  # window is closing
+        except Exception as e:
+            debug(f"Folder poll failed: {e}")
+        parent.after(FOLDER_POLL_MS, poll_folders)
+
+    parent.after(FOLDER_POLL_MS, poll_folders)
+
+    def open_image(img_path):
+        try:
+            os.startfile(str(img_path))
+        except Exception as e:
+            messagebox.showerror("Open Image", f"Could not open {img_path.name}:\n{e}")
     
     def create_thumbnail(parent, img_path, idx):
         """Create a thumbnail widget for an image with lazy loading and selection."""
@@ -3102,17 +3577,23 @@ def build_explorer_panel(parent):
                           font=FONT_SMALL, fg="#888888", bg="#2b2b2b")
         details.pack(anchor="w")
 
+        # Ratios this image has already been exported at (filled by refresh_badges)
+        badge = tk.Label(info_frame, text="", font=FONT_SMALL, fg="#4ade80", bg="#2b2b2b")
+        badge.pack(anchor="w", pady=(2, 0))
+
         # Lazy load the thumbnail image on the shared pool
         queue_thumbnail(img_label, img_path)
-        
+
         state = {
             "selected": False,
             "hovered": False,
+            "processed": [],
             "thumb_frame": thumb_frame,
             "content_frame": content_frame,
             "info_frame": info_frame,
             "filename": filename,
             "details": details,
+            "badge": badge,
         }
         thumbnail_states[idx] = state
 
@@ -3150,30 +3631,32 @@ def build_explorer_panel(parent):
             state["hovered"] = False
             apply_thumbnail_style(state)
         
-        for widget in (thumb_frame, content_frame, info_frame, img_label, filename, details):
+        for widget in (thumb_frame, content_frame, info_frame, img_label, filename, details, badge):
             widget.bind("<Enter>", on_enter)
             widget.bind("<Leave>", on_leave)
             widget.bind("<Button-1>", on_click)
+            widget.bind("<Double-Button-1>", lambda e: open_image(img_path))  # open in default viewer
     
     def extract_number(filepath):
         """Extract the numeric part from filenames like DSC_1234.jpg"""
         match = re.search(r'(\d+)', filepath.stem)
         return int(match.group(1)) if match else 0
 
-    def clear_thumbnails():
+    def clear_thumbnails(reset_form=True):
         cancel_thumbnail_jobs()
         for widget in thumb_container.winfo_children():
             widget.destroy()
         thumbnail_states.clear()
-        clear_selection()
+        clear_selection(reset_form=reset_form)
 
     def refresh_thumbnails(force_refresh=False):
         """Refresh the thumbnail list.
 
         Rebuilds when force_refresh=True (Refresh button / folder change) or when the set of
-        files to show changed (new files, or a different "Show latest" limit).
+        files to show changed (new files, or a different "Show latest" limit). The current
+        selection is kept for files that are still listed.
         """
-        nonlocal image_file_paths
+        nonlocal image_file_paths, last_clicked_index
 
         try:
             edited_dir = get_edited_dir()
@@ -3187,13 +3670,32 @@ def build_explorer_panel(parent):
             new_image_paths = all_images if limit == "All" else all_images[:int(limit)]
 
             if force_refresh or new_image_paths != image_file_paths:
-                clear_thumbnails()
+                previously_selected = {image_file_paths[i] for i in selected_indices if i < len(image_file_paths)}
+                anchor_path = (image_file_paths[last_clicked_index]
+                               if last_clicked_index is not None and last_clicked_index < len(image_file_paths)
+                               else None)
+
+                scroll_top = canvas.yview()[0]
+                # Don't wipe the metadata form: the selected image is usually still listed.
+                clear_thumbnails(reset_form=False)
                 image_file_paths = new_image_paths
                 for idx, img_path in enumerate(image_file_paths):
                     create_thumbnail(thumb_container, img_path, idx)
 
+                for idx, img_path in enumerate(image_file_paths):
+                    if img_path in previously_selected:
+                        set_thumbnail_selected(idx, True)
+                if anchor_path in image_file_paths:
+                    last_clicked_index = image_file_paths.index(anchor_path)
+                if is_edit_mode() and previously_selected and not selected_indices and hasattr(edit_frame, "clear_form"):
+                    edit_frame.clear_form()  # the image being edited is gone
+                update_selection_label()
+                refresh_badges()
+                folder_watch["edited_applied"] = folder_signature(edited_dir)
+
                 thumb_container.update_idletasks()
                 canvas.config(scrollregion=canvas.bbox("all"))
+                canvas.yview_moveto(scroll_top)  # keep the user's place when the list refreshes
                 setup_mousewheel()
 
         except Exception as e:
@@ -3224,8 +3726,25 @@ def build_explorer_panel(parent):
     # --- Batch processing buttons ---
     button_frame = tk.Frame(parent, bg="#1a1a1a")
     button_frame.pack(fill="x", padx=8, pady=4)
-    
-    clear_btn = tk.Button(button_frame, text=tr("clear"), 
+
+    select_btn = tk.Menubutton(button_frame, text=tr("explorer_select"), font=FONT_NORMAL,
+                               bg="#3a3a3a", fg="white", activebackground="#4a4a4a",
+                               activeforeground="white", relief="ridge", bd=1, cursor="hand2",
+                               padx=8, pady=4)
+    select_menu = tk.Menu(select_btn, tearoff=False)
+    select_btn.configure(menu=select_menu)
+
+    def rebuild_select_menu():
+        select_menu.delete(0, "end")
+        select_menu.add_command(label=tr("select_all"), command=select_all)
+        select_menu.add_command(label=tr("select_unprocessed"), command=select_unprocessed)
+        select_menu.add_separator()
+        select_menu.add_command(label=tr("select_none"), command=clear_selection)
+
+    rebuild_select_menu()
+    select_btn.pack(side="left", padx=4)
+
+    clear_btn = tk.Button(button_frame, text=tr("clear"),
                          command=clear_selection,
                          font=FONT_NORMAL, bg="#3a3a3a", fg="white",
                          relief="ridge", bd=1, cursor="hand2")
@@ -3237,10 +3756,12 @@ def build_explorer_panel(parent):
                                  relief="ridge", bd=1, cursor="hand2", 
                                  activeforeground="#ffd900", activebackground="#3a3a3a")
     process_batch_btn.pack(side="left", padx=4)
+    Tooltip(process_batch_btn, lambda: tr("tip_process_selected"))
 
     def update_explorer_for_mode(*_args):
         nonlocal last_clicked_index
         if is_edit_mode():
+            select_btn.pack_forget()
             process_batch_btn.pack_forget()
             if len(selected_indices) > 1:
                 keep_index = last_clicked_index if last_clicked_index in selected_indices else next(iter(selected_indices))
@@ -3254,6 +3775,8 @@ def build_explorer_panel(parent):
             elif hasattr(edit_frame, "clear_form"):
                 edit_frame.clear_form()
         else:
+            if not select_btn.winfo_manager():
+                select_btn.pack(side="left", padx=4, before=clear_btn)
             if not process_batch_btn.winfo_manager():
                 process_batch_btn.pack(side="left", padx=4)
         update_selection_label()
@@ -3280,7 +3803,10 @@ def build_explorer_panel(parent):
     def refresh_explorer_texts():
         open_folder_txt.config(text=tr("explorer_open_folder"))
         refresh_btn.config(text=tr("explorer_refresh"))
+        output_btn.config(text=tr("explorer_open_output"))
         limit_label.config(text=tr("explorer_show_latest"))
+        select_btn.config(text=tr("explorer_select"))
+        rebuild_select_menu()
         clear_btn.config(text=tr("clear"))
         process_batch_btn.config(text=tr("explorer_process_selected"))
         update_selection_label()
@@ -3291,7 +3817,13 @@ def build_explorer_panel(parent):
             path_label.config(text=f"{tr('explorer_title')}: (not set)")
 
     language_refreshers.append(refresh_explorer_texts)
-    
+
+    # Hooks for the main window's keyboard shortcuts
+    parent.select_all = select_all
+    parent.clear_selection = clear_selection
+    parent.process_selected = process_selected_batch
+    parent.refresh = lambda: refresh_thumbnails(force_refresh=True)
+
     return parent
 
 # Build embedded explorer panel
@@ -3615,6 +4147,54 @@ status_label = tk.Label(center_frame, text=tr("status_waiting"), font=FONT_LARGE
                        wraplength=500, justify="center", fg="#e6e6e6")
 status_label.pack(pady=10, padx=20, fill="x")
 
+# Determinate progress bar shown under the status text while a background task runs.
+progress_bar = ttk.Progressbar(center_frame, mode="determinate", maximum=1.0)
+
+def show_progress(fraction):
+    if not progress_bar.winfo_manager():
+        progress_bar.pack(after=status_label, fill="x", padx=60, pady=(0, 10))
+    progress_bar["value"] = max(0.0, min(1.0, float(fraction)))
+
+def hide_progress():
+    progress_bar["value"] = 0
+    progress_bar.pack_forget()
+
+# --- Keyboard shortcuts ---
+TEXT_INPUT_CLASSES = {"Entry", "TEntry", "Text", "Spinbox", "TSpinbox", "TCombobox"}
+
+def typing_in_text_field():
+    try:
+        widget = root.focus_get()
+    except (KeyError, tk.TclError):  # focus is in a Tk-internal popup (e.g. combobox list)
+        return True
+    return widget is not None and widget.winfo_class() in TEXT_INPUT_CLASSES
+
+def bind_shortcut(sequences, action, allow_in_text=False):
+    def handler(_event):
+        if not allow_in_text and typing_in_text_field():
+            return None  # let the text field handle the key (Ctrl+A, Esc, ...)
+        action()
+        return "break"
+    for sequence in sequences:
+        root.bind(sequence, handler)
+
+def apply_metadata_shortcut():
+    if is_edit_mode() and hasattr(edit_frame, "apply_current"):
+        edit_frame.apply_current()
+
+bind_shortcut(["<Control-Key-1>"], lambda: set_app_mode("ratio"), allow_in_text=True)
+bind_shortcut(["<Control-Key-2>"], lambda: set_app_mode("stitch"), allow_in_text=True)
+bind_shortcut(["<Control-Key-3>"], lambda: set_app_mode("edit"), allow_in_text=True)
+bind_shortcut(["<F5>"], lambda: explorer_host.refresh(), allow_in_text=True)
+bind_shortcut(["<Control-Return>"], lambda: explorer_host.process_selected(), allow_in_text=True)
+bind_shortcut(["<Control-s>", "<Control-S>"], apply_metadata_shortcut, allow_in_text=True)
+bind_shortcut(["<Control-a>", "<Control-A>"], lambda: explorer_host.select_all())
+def clear_selection_shortcut():
+    if not is_edit_mode():  # in Edit mode this would wipe unsaved form edits
+        explorer_host.clear_selection()
+
+bind_shortcut(["<Escape>"], clear_selection_shortcut)
+
 def refresh_localized_ui(*a):
     refresh_translations()
     apply_ui_font_for_language()
@@ -3625,6 +4205,8 @@ def refresh_localized_ui(*a):
     clear_title_btn.config(text=tr("clear"))
     btn_transfer.txt_lbl.config(text=tr("btn_transfer"))
     btn_match.txt_lbl.config(text=tr("btn_match_nefs"))
+    btn_captures.txt_lbl.config(text=tr("btn_open_captures"))
+    rebuild_recent_titles_menu()
     ratio_label.config(text=tr("title_ratio"))
     details_off.config(text=tr("details_clean"))
     details_on.config(text=tr("details_stamped"))
