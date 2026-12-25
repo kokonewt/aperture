@@ -1,5 +1,7 @@
 @echo off
 
-pyinstaller --noconsole --onefile --icon=icon.ico --add-data "resources/icons;resources/icons" --add-data "resources/fonts;resources/fonts" --add-data "locales;locales" app.py
+rem Needs: pip install pyinstaller pywebview pillow piexif geocoder
+rem The app.spec file holds the bundled data (ui, locales, fonts, icon).
+pyinstaller --noconfirm app.spec
 
 pause

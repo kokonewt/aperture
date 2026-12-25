@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark" data-accent="sun">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Aperture</title>
+  <link rel="stylesheet" href="/ui/styles.css">
+</head>
+<body>
+  <div class="app" id="app">
+    <nav id="rail" class="rail"></nav>
+    <aside id="panel" class="panel">
+      <div id="panel-vt" class="panel-inner"></div>
+      <div id="panel-resizer" class="panel-resizer" title=""></div>
+    </aside>
+    <main id="main" class="main">
+      <header id="toolbar" class="toolbar"></header>
+      <div id="work" class="work">
+        <section id="canvas" class="canvas"></section>
+        <aside id="inspector" class="inspector"><div id="insp-vt" class="insp-scroll"></div></aside>
+        <div id="toast-root" class="toast-root"></div>
+      </div>
+    </main>
+  </div>
+  <div id="overlay-root"></div>
+  <div id="drop-overlay" class="drop-overlay">
+    <div>
+      <svg class="icon" viewBox="0 0 24 24"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>
+      <div class="t1" data-i18n="drop_title">Drop photos to frame them</div>
+      <div class="t2" data-i18n="drop_body">Files and folders are added to a temporary list.</div>
+    </div>
+  </div>
+  <script src="/ui/icons.js"></script>
+  <script src="/ui/map.js"></script>
+  <script src="/ui/js/base.js"></script>
+  <script src="/ui/js/controls.js"></script>
+  <script src="/ui/js/library.js"></script>
+  <script src="/ui/js/canvas.js"></script>
+  <script src="/ui/js/inspector.js"></script>
+  <script src="/ui/js/pages.js"></script>
+  <script src="/ui/js/main.js"></script>
+</body>
+</html>

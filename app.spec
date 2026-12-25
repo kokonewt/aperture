@@ -5,7 +5,8 @@ a = Analysis(
     ['app.py'],
     pathex=[],
     binaries=[],
-    datas=[('resources/icons', 'resources/icons'), ('resources/fonts', 'resources/fonts'), ('locales', 'locales')],
+    # ui/ is the WebView front end; icon.ico is also the window icon at runtime.
+    datas=[('ui', 'ui'), ('locales', 'locales'), ('resources/fonts', 'resources/fonts'), ('icon.ico', '.')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

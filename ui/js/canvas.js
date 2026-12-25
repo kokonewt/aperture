@@ -1,0 +1,505 @@
+'use strict';
+/* Toolbar, canvas (the photo being worked on), guides and the full-screen viewer. */
+
+// ---------------------------------------------------------------------------
+// Toolbar: [panel toggle + what you're looking at] [mode switch] [primary action]
+// ---------------------------------------------------------------------------
+function ensureToolbar() {
+  if (!S.ui.tb || !S.ui.tb.left.isConnected) {
+    S.ui.tb = { left: h('div', { class: 'tb-left' }), center: h('div', { class: 'tb-center' }), right: h('div', { class: 'tb-right' }) };
+    $('#toolbar').replaceChildren(S.ui.tb.left, S.ui.tb.center, S.ui.tb.right);
+    S.ui.modeSeg = null;
+  }
+  return S.ui.tb;
+}
+
+function renderToolbar() {
+  const tb = ensureToolbar();
+  if (!isLibView()) { tb.left.replaceChildren(); tb.center.replaceChildren(); tb.right.replaceChildren(); S.ui.modeSeg = null; return; }
+  const view = S.view, list = S.lists[view] || [], sel = selectedItems(), cur = currentItem();
+  let title, sub;
+  if (isWorkView() && S.mode === 'stitch' && sel.length) {
+    title = tn('stitch_title', sel.length);
+    sub = t('stitch_sub');
+  } else if (cur) {
+    title = cur.name;
+    sub = sel.length > 1 ? tn('n_selected', sel.length, { total: list.length }) : `${formatBytes(cur.size)} \u00b7 ${t('nav_' + view)}`;
+  } else {
+    title = t('nav_' + view);
+    sub = tn('n_photos', list.length);
+  }
+  tb.left.replaceChildren(
+    h('button', { class: 'btn ghost icon', title: `${t('toggle_panel')} (Ctrl+B)`, onClick: () => togglePanel() }, icon('sidebar')),
+    h('div', { class: 'tb-titles' }, h('div', { class: 'tb-title', title }, title), h('div', { class: 'tb-sub' }, sub)));
+
+  if (isWorkView()) {
+    if (!S.ui.modeSeg || !tb.center.contains(S.ui.modeSeg)) {
+      S.ui.modeSeg = segmented([
+        { value: 'frame', label: t('tab_frame'), icon: 'frame', title: t('tab_frame_tip') },
+        { value: 'stitch', label: t('tab_stitch'), icon: 'stitch', title: t('tab_stitch_tip') },
+        { value: 'info', label: t('tab_info'), icon: 'info', title: t('tab_info_tip') },
+      ], S.mode, setMode);
+      S.ui.modeSeg.id = 'mode-seg';
+      tb.center.replaceChildren(S.ui.modeSeg);
+    } else S.ui.modeSeg.setValue(S.mode);
+  } else { tb.center.replaceChildren(); S.ui.modeSeg = null; }
+
+  fill(tb.right, toolbarActions());
+}
+
+function toolbarActions() {
+  const sel = selectedItems();
+  if (isWorkView() && S.mode === 'info') {
+    const dirty = S.info && S.info.dirty && S.info.dirty.size;
+    const editable = sel.filter(i => isJpeg(i.path)).length;
+    return [
+      dirty ? h('button', { class: 'btn ghost', onClick: revertInfo }, t('revert')) : null,
+      h('button', { id: 'save-btn', class: 'btn primary', disabled: !dirty || !editable, onClick: saveInfo, title: 'Ctrl+S' },
+        h('span', { class: 'lbl' }, icon('check'), editable > 1 ? tn('save_n', editable) : t('save'))),
+    ];
+  }
+  if (isWorkView()) return exportButton();
+  if (!sel.length) return [];
+  const cur = currentItem();
+  return [
+    h('button', { class: 'btn ghost icon', title: `${t('quick_look')} (Space)`, onClick: () => openViewer(S.view, cur.path) }, icon('eye')),
+    h('button', { class: 'btn ghost icon', title: t('show_in_folder'), onClick: () => call('reveal', cur.path) }, icon('folder')),
+    h('button', { class: 'btn danger', title: `${t('move_to_bin')} (Delete)`, onClick: () => deleteItems(S.view, sel.map(i => i.path)) },
+      icon('trash'), sel.length > 1 ? String(sel.length) : null),
+  ];
+}
+
+function exportButton() {
+  const kind = S.mode === 'stitch' ? 'stitch' : 'frame';
+  const n = kind === 'stitch' ? S.stitchOrder.length : S.sel[S.view].size;
+  const ok = kind === 'stitch' ? n >= 2 : n >= 1;
+  const working = S.task && S.task.kind === 'export';
+  const btn = h('button', { id: 'export-btn', class: 'btn primary' + (working ? ' working' : ''), disabled: !working && (!ok || !!S.task), onClick: runExport, title: 'Ctrl+Enter' });
+  if (working) {
+    btn.append(h('div', { class: 'progress-fill' }), h('span', { class: 'lbl' }));
+    S.ui.exportBtn = btn;
+    updateExportProgress();
+    return [btn, S.task.total > 1 ? h('button', { class: 'btn ghost icon', title: t('cancel'), onClick: () => call('cancel_task') }, icon('x')) : null];
+  }
+  S.ui.exportBtn = null;
+  let label;
+  if (kind === 'stitch') label = ok ? tn('stitch_n', n) : t('stitch_pick_two');
+  else label = ok ? tn('export_n', n) : t('export');
+  btn.append(h('span', { class: 'lbl' }, icon(kind === 'stitch' ? 'stitch' : 'share'), label));
+  return [btn];
+}
+
+function updateExportProgress() {
+  const btn = S.ui.exportBtn;
+  if (!btn || !btn.isConnected || !S.task) return;
+  const pct = Math.round((S.task.fraction || 0) * 100);
+  btn.style.setProperty('--p', pct + '%');
+  btn.querySelector('.lbl').textContent = S.task.total > 1
+    ? t('exporting_count', { done: Math.min(S.task.done + 1, S.task.total), total: S.task.total })
+    : t('exporting');
+}
+
+async function runExport() {
+  if (!isWorkView() || S.mode === 'info') return;
+  if (S.task) { toast(t('busy'), { kind: 'info' }); return; }
+  const kind = S.mode === 'stitch' ? 'stitch' : 'frame';
+  const paths = kind === 'stitch' ? [...S.stitchOrder] : selectedItems().map(i => i.path);
+  if (!paths.length || (kind === 'stitch' && paths.length < 2)) return;
+  const res = await call('export', kind, paths, S.settings.stamped ? S.title : '');
+  if (!res) return;
+  if (res.busy) { toast(t('busy'), { kind: 'info' }); return; }
+  if (res.error) { toast(t('error_' + res.error), { kind: 'error' }); return; }
+  if (res.recent_titles) S.settings.recent_titles = res.recent_titles;
+  S.task = { kind: 'export', sub: kind, done: 0, total: kind === 'stitch' ? 1 : paths.length, fraction: 0, name: '' };
+  renderToolbar();
+}
+
+// ---------------------------------------------------------------------------
+// Canvas
+// ---------------------------------------------------------------------------
+function renderCanvas() {
+  const canvas = $('#canvas');
+  if (!S.paths.root_ok && S.view !== 'settings') { mountPage(renderWelcome()); return; }
+  if (S.view === 'import') { mountPage(renderImport()); return; }
+  if (S.view === 'settings') { mountPage(renderSettings()); return; }
+  canvas.classList.remove('page-mode');
+  const items = S.lists[S.view] || [];
+  const sel = selectedItems();
+  if (!items.length) { showGuide(emptyGuide(S.view)); return; }
+  if (!sel.length) { showGuide(viewGuide(S.view)); return; }
+  const st = ensureStage();
+  // Frame/Stitch output is a photo on white paper: the frame itself is the paper, so ratio changes reshape it.
+  st.root.classList.toggle('paper', isWorkView() && S.mode !== 'info');
+  renderCaption();
+  if (isWorkView() && S.mode === 'stitch' && sel.length < 2) {
+    stageMessage('stitch', t('stitch_need_two_title'), t('select_photos_stitch'));
+    return;
+  }
+  if (isWorkView() && S.mode !== 'info') { stageLoading(true); schedulePreview(20); }
+  else {
+    const cur = currentItem();
+    if (st.key !== 'orig|' + cur.path) { st.key = 'orig|' + cur.path; stageLoading(true); showInStage(cur.view, { name: cur.name }); }
+  }
+}
+
+function mountPage(el) {
+  const canvas = $('#canvas');
+  unmountStage();
+  const sameView = canvas.dataset.page === S.view;
+  const scroll = sameView ? canvas.scrollTop : 0;
+  canvas.classList.add('page-mode');
+  if (S.ui.pageEnter || !sameView) el.classList.add('enter');
+  S.ui.pageEnter = false;
+  canvas.dataset.page = S.view;
+  canvas.replaceChildren(el);
+  canvas.scrollTop = scroll;
+}
+
+function showGuide(card) {
+  const canvas = $('#canvas');
+  unmountStage();
+  canvas.dataset.page = '';
+  canvas.replaceChildren(h('div', { class: 'guide' }, card));
+}
+
+// --- the stage keeps its frame between photos so size/ratio changes morph instead of jumping ---
+const stageObserver = new ResizeObserver(() => fitStage(true));
+
+function ensureStage() {
+  const canvas = $('#canvas');
+  let st = S.ui.stage;
+  if (st && canvas.contains(st.root)) return st;
+  canvas.dataset.page = '';
+  const frame = h('div', { class: 'frame instant' });
+  const busy = h('div', { class: 'spinner busy' });
+  const msg = h('div', { class: 'stage-msg hidden' });
+  const tag = h('div', { class: 'compare-tag' }, t('original'));
+  const root = h('div', { class: 'stage', title: t('preview_tip') }, frame, busy, msg, tag);
+  const cap = h('div', { class: 'caption' });
+  canvas.replaceChildren(root, cap);
+  st = S.ui.stage = { root, frame, busy, msg, cap, w: 0, h: 0, key: null, seq: 0, img: null, orig: null, name: '' };
+  root.addEventListener('dblclick', () => { if (st.img && st.img.src && !st.frame.style.visibility) openImageViewer(st.img.src, st.name); });
+  stageObserver.observe(root);
+  return st;
+}
+
+function unmountStage() {
+  if (S.ui.stage) stageObserver.unobserve(S.ui.stage.root);
+  S.ui.stage = null;
+}
+
+function fitStage(instant) {
+  const st = S.ui.stage;
+  if (!st || !st.w) return;
+  const r = st.root.getBoundingClientRect();
+  const pad = r.width < 520 ? 20 : 40;
+  const aw = Math.max(40, r.width - pad * 2), ah = Math.max(40, r.height - pad * 2);
+  const s = Math.min(aw / st.w, ah / st.h);
+  if (instant) st.frame.classList.add('instant');
+  st.frame.style.width = Math.round(st.w * s) + 'px';
+  st.frame.style.height = Math.round(st.h * s) + 'px';
+  if (instant) { st.frame.getBoundingClientRect(); requestAnimationFrame(() => st.frame.classList.remove('instant')); }
+}
+
+function stageLoading(on) {
+  const st = S.ui.stage;
+  if (st) st.root.classList.toggle('loading', !!on);
+}
+
+function stageMessage(iconName, title, body) {
+  const st = S.ui.stage;
+  if (!st) return;
+  st.key = null;
+  st.seq++;
+  stageLoading(false);
+  st.frame.style.visibility = 'hidden';
+  st.msg.replaceChildren(h('div', null, icon(iconName), h('div', { class: 't1' }, title), body ? h('div', null, body) : null));
+  st.msg.classList.remove('hidden');
+}
+
+/** Cross-fade a new image into the frame once it has loaded; the frame morphs to the new shape. */
+function showInStage(url, { width = 0, height = 0, original = null, name = '' } = {}) {
+  const st = S.ui.stage;
+  if (!st) return;
+  const seq = ++st.seq;
+  const pre = new Image();
+  pre.decoding = 'async';
+  pre.onload = () => {
+    if (seq !== st.seq || S.ui.stage !== st) return;
+    const first = !st.w || st.frame.style.visibility === 'hidden';
+    st.w = width || pre.naturalWidth;
+    st.h = height || pre.naturalHeight;
+    st.name = name;
+    st.frame.style.visibility = '';
+    st.msg.classList.add('hidden');
+    fitStage(first);
+    const img = h('img', { class: 'preview' + (first ? '' : ' out'), src: url, alt: '' });
+    st.frame.append(img);
+    const old = st.img;
+    st.img = img;
+    if (!first) requestAnimationFrame(() => requestAnimationFrame(() => { img.classList.remove('out'); if (old) old.classList.add('out'); }));
+    for (const el of st.frame.querySelectorAll('img.preview')) if (el !== img && el !== old) el.remove();
+    if (old) setTimeout(() => old.remove(), 260);
+    if (original) {
+      if (!st.orig) st.orig = h('img', { class: 'original', alt: '' });
+      st.orig.src = original;
+      st.frame.append(st.orig);
+    } else if (st.orig) { st.orig.remove(); st.orig = null; }
+    stageLoading(false);
+  };
+  pre.onerror = () => {
+    if (seq !== st.seq) return;
+    stageMessage('alert', t('cannot_read'), name);
+  };
+  pre.src = url;
+}
+
+function renderCaption() {
+  const st = S.ui.stage;
+  if (!st) return;
+  const sel = selectedItems(), cur = currentItem();
+  const parts = [];
+  if (sel.length > 1 && !(isWorkView() && S.mode === 'stitch')) {
+    const idx = Math.max(0, sel.findIndex(i => i.path === cur.path));
+    parts.push(h('div', { class: 'pager' },
+      h('button', { class: 'btn icon', title: `${t('prev')} ([)`, onClick: () => stepCurrent(-1) }, icon('chevronLeft')),
+      h('span', null, `${idx + 1} / ${sel.length}`),
+      h('button', { class: 'btn icon', title: `${t('next')} (])`, onClick: () => stepCurrent(1) }, icon('chevronRight'))));
+  }
+  st.fileEl = h('span', { class: 'file' });
+  parts.push(st.fileEl);
+  if (isWorkView() && S.mode === 'frame') {
+    const cmp = h('button', { class: 'btn ghost', title: t('compare_tip') }, icon('compare'), t('compare'));
+    const on = () => st.root.classList.add('comparing');
+    const off = () => st.root.classList.remove('comparing');
+    cmp.addEventListener('pointerdown', on);
+    cmp.addEventListener('pointerup', off);
+    cmp.addEventListener('pointerleave', off);
+    parts.push(cmp);
+  }
+  if (!isWorkView() || S.mode === 'info') st.fileEl.textContent = cur ? cur.name : '';
+  st.cap.replaceChildren(...parts);
+}
+
+function setCaptionFile(text) {
+  const st = S.ui.stage;
+  if (st && st.fileEl) { st.fileEl.textContent = text; st.fileEl.title = text; }
+}
+
+// --- live preview ---
+let previewSeq = 0;
+const schedulePreview = (() => { let id; return (ms = 150) => { clearTimeout(id); id = setTimeout(updatePreview, ms); }; })();
+
+function previewKey(kind, paths) {
+  const s = S.settings;
+  return JSON.stringify([kind, paths, s.stamped ? S.title : '', s.ratio, s.stamped, s.selected_details, s.detail_font,
+    s.font_size_bottom, s.font_size_left, s.add_border, s.padding_percent, s.compress]);
+}
+
+async function updatePreview() {
+  const st = S.ui.stage;
+  if (!st || !isWorkView() || S.mode === 'info') return;
+  const kind = S.mode === 'stitch' ? 'stitch' : 'frame';
+  const cur = currentItem();
+  const paths = kind === 'stitch' ? [...S.stitchOrder] : (cur ? [cur.path] : []);
+  if (!paths.length || (kind === 'stitch' && paths.length < 2)) { stageLoading(false); return; }
+  const key = previewKey(kind, paths);
+  if (key === st.key) { stageLoading(false); return; }
+  const seq = ++previewSeq;
+  stageLoading(true);
+  const res = await call('render_preview', kind, paths, S.title);
+  if (seq !== previewSeq || S.ui.stage !== st) return;
+  if (!res || res.error) {
+    stageMessage('alert', t('preview_failed'), res && res.error ? res.error : '');
+    setCaptionFile('');
+    return;
+  }
+  st.key = key;
+  showInStage(res.url, { width: res.width, height: res.height, name: res.name, original: kind === 'frame' && cur ? cur.view : null });
+  setCaptionFile(res.name);
+}
+
+// ---------------------------------------------------------------------------
+// Guides: empty canvases explain the next step and offer it as a button.
+// ---------------------------------------------------------------------------
+function guideCard({ iconName, title, lead, steps = [], actions = null }) {
+  return h('div', { class: 'guide-card' },
+    h('div', { class: 'guide-mark' }, icon(iconName)),
+    h('h2', null, title),
+    lead ? h('p', { class: 'lead' }, lead) : null,
+    steps.length ? h('div', { class: 'steps' }, steps) : null,
+    actions ? h('div', { class: 'step', style: { paddingLeft: 0 } }, h('div', { class: 'actions', style: { gridColumn: '1 / -1' } }, actions)) : null);
+}
+
+function step(n, state, title, desc, actions = null) {
+  return h('div', { class: 'step ' + state },
+    h('div', { class: 'num' }, state === 'done' ? icon('check') : n),
+    h('div', null, h('div', { class: 'st' }, title), desc ? h('div', { class: 'sd' }, desc) : null,
+      actions ? h('div', { class: 'actions' }, actions) : null));
+}
+
+const kbd = k => h('span', { class: 'kbd' }, k);
+
+function viewGuide(view) {
+  const items = S.lists[view] || [];
+  if (view === 'captures') {
+    return guideCard({
+      iconName: 'camera', title: t('guide_cull_title'), lead: t('guide_cull_lead'),
+      steps: [
+        step(1, 'active', t('guide_cull_1'), [t('guide_cull_1d'), ' ', kbd('\u2190 \u2192')],
+          [h('button', { class: 'btn primary', onClick: () => { selectPaths([items[0].path]); } }, t('guide_start_first'))]),
+        step(2, '', t('guide_cull_2'), [t('guide_cull_2d'), ' ', kbd('Delete')]),
+        step(3, '', t('guide_cull_3'), t('guide_cull_3d')),
+      ],
+    });
+  }
+  if (view === 'exports') {
+    return guideCard({
+      iconName: 'share', title: t('guide_exports_title'), lead: t('guide_exports_lead'),
+      actions: [h('button', { class: 'btn', onClick: () => call('open_folder', 'exports') }, icon('folder'), t('open_folder'))],
+    });
+  }
+  const todo = view === 'edited' ? items.filter(i => !(i.exported || []).includes(S.settings.ratio)) : items;
+  const selectAllBtn = h('button', { class: 'btn', onClick: () => guardInfo().then(ok => ok && selectAll()) }, t('select_all'), ' ', kbd('Ctrl+A'));
+  if (S.mode === 'info') {
+    return guideCard({
+      iconName: 'info', title: t('guide_info_title'), lead: t('guide_info_lead'),
+      steps: [
+        step(1, 'active', t('guide_pick'), t('guide_pick_d'), [selectAllBtn]),
+        step(2, '', t('guide_info_2'), t('guide_info_2d')),
+        step(3, '', t('guide_info_3'), [t('guide_info_3d'), ' ', kbd('Ctrl+S')]),
+      ],
+    });
+  }
+  if (S.mode === 'stitch') {
+    return guideCard({
+      iconName: 'stitch', title: t('guide_stitch_title'), lead: t('guide_stitch_lead'),
+      steps: [
+        step(1, 'active', t('guide_stitch_1'), [t('guide_stitch_1d'), ' ', kbd('Ctrl'), '+', t('click')]),
+        step(2, '', t('guide_stitch_2'), t('guide_stitch_2d')),
+        step(3, '', t('guide_stitch_3'), t('guide_stitch_3d')),
+      ],
+    });
+  }
+  if (view === 'edited' && !todo.length) {
+    return guideCard({
+      iconName: 'checkCircle', title: t('guide_done_title'), lead: t('guide_done_lead', { ratio: S.settings.ratio }),
+      actions: [
+        h('button', { class: 'btn primary', onClick: () => setView('exports') }, icon('share'), t('guide_view_exports')),
+        selectAllBtn,
+      ],
+    });
+  }
+  const pickTodo = view === 'edited' && todo.length !== items.length
+    ? h('button', { class: 'btn primary', onClick: () => guardInfo().then(ok => ok && selectPaths(todo.map(i => i.path))) }, tn('select_todo', todo.length))
+    : null;
+  return guideCard({
+    iconName: 'frame', title: t('guide_frame_title'), lead: t('guide_frame_lead'),
+    steps: [
+      step(1, 'active', t('guide_pick'), t('guide_pick_d'), [pickTodo, selectAllBtn]),
+      step(2, '', t('guide_look'), t('guide_look_d')),
+      step(3, '', t('guide_export'), [t('guide_export_d'), ' ', kbd('Ctrl+Enter')]),
+    ],
+  });
+}
+
+function emptyGuide(view) {
+  if (view === 'edited' || view === 'dropped') {
+    return guideCard({
+      iconName: 'image', title: t('guide_empty_title'), lead: t('guide_empty_lead'),
+      steps: [
+        step(1, S.counts.captures ? 'done' : 'active', t('guide_empty_1'), t('guide_empty_1d'),
+          S.counts.captures ? null : [h('button', { class: 'btn', onClick: () => setView('import') }, icon('sd'), t('go_import'))]),
+        step(2, S.counts.captures ? 'active' : '', t('guide_empty_2'), t('guide_empty_2d', { path: S.paths.edited || 'Edited' }),
+          [h('button', { class: 'btn', onClick: () => call('open_folder', 'edited') }, icon('folder'), t('open_folder'))]),
+        step(3, '', t('guide_empty_3'), t('guide_empty_3d')),
+      ],
+    });
+  }
+  if (view === 'captures') {
+    return guideCard({
+      iconName: 'camera', title: t('empty_captures_title'), lead: t('empty_captures_body'),
+      actions: [h('button', { class: 'btn primary', onClick: () => setView('import') }, icon('sd'), t('go_import'))],
+    });
+  }
+  return guideCard({
+    iconName: 'share', title: t('empty_exports_title'), lead: t('empty_exports_body'),
+    actions: [h('button', { class: 'btn primary', onClick: () => setView('edited') }, icon('grid'), t('guide_go_edited'))],
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Full-screen viewer
+// ---------------------------------------------------------------------------
+function openViewer(view, path) {
+  const items = visibleItems(view);
+  let idx = items.findIndex(i => i.path === path);
+  if (idx < 0) return;
+  const canDelete = view === 'captures' || view === 'exports';
+  const root = h('div', { class: 'viewer' });
+  const close = () => { leave(root); popOverlay(entry); };
+  const show = () => {
+    const item = items[idx];
+    const stage = h('div', { class: 'viewer-stage loading' }, h('div', { class: 'spinner light' }));
+    const img = h('img', {
+      src: item.view, alt: '',
+      onLoad: () => stage.classList.remove('loading'),
+      onError: () => {
+        stage.classList.remove('loading');
+        img.replaceWith(h('div', { class: 'viewer-broken' }, icon('alert'), h('div', null, t('cannot_read'))));
+      },
+    });
+    add(stage, [img,
+      idx > 0 ? h('button', { class: 'btn icon viewer-nav prev', onClick: () => go(-1) }, icon('chevronLeft')) : null,
+      idx < items.length - 1 ? h('button', { class: 'btn icon viewer-nav next', onClick: () => go(1) }, icon('chevronRight')) : null]);
+    const chips = h('div', { class: 'viewer-info' });
+    fill(root,
+      h('div', { class: 'viewer-bar' },
+        h('button', { class: 'btn', onClick: close }, icon('x'), t('close')),
+        h('div', { class: 'name' }, item.name, h('span', { class: 'sub' }, `${idx + 1} / ${items.length}`)),
+        h('button', { class: 'btn icon', title: t('open_default'), onClick: () => call('open_file', item.path) }, icon('external')),
+        h('button', { class: 'btn icon', title: t('show_in_folder'), onClick: () => call('reveal', item.path) }, icon('folder')),
+        canDelete ? h('button', { class: 'btn icon danger', title: t('move_to_bin'), onClick: removeCurrent }, icon('trash')) : null),
+      stage, chips);
+    call('photo_details', item.path).then(d => {
+      if (!d || items[idx] !== item) return;
+      const parts = [d['Camera Model'], d['Focal Length'], d['F-stop'], d['Shutter Speed'], d.ISO && 'ISO ' + d.ISO,
+        [d.Date, d.Time].filter(Boolean).join(' '), d.Category,
+        d.Latitude && d.Longitude ? `${d.Latitude}, ${d.Longitude}` : null];
+      chips.replaceChildren(...parts.filter(Boolean).map(p => h('span', { class: 'vchip' }, p)));
+    });
+  };
+  const go = d => { const n = idx + d; if (n >= 0 && n < items.length) { idx = n; show(); } };
+  async function removeCurrent() {
+    const item = items[idx];
+    if (await deleteItems(view, [item.path])) {
+      items.splice(idx, 1);
+      if (!items.length) { close(); return; }
+      idx = Math.min(idx, items.length - 1);
+      show();
+    }
+  }
+  const entry = {
+    onKey: e => {
+      if (e.key === 'Escape' || e.key === ' ') { e.preventDefault(); close(); }
+      else if (e.key === 'ArrowLeft') { e.preventDefault(); go(-1); }
+      else if (e.key === 'ArrowRight') { e.preventDefault(); go(1); }
+      else if (e.key === 'Delete' && canDelete) { e.preventDefault(); removeCurrent(); }
+    },
+  };
+  pushOverlay(entry);
+  $('#overlay-root').append(root);
+  show();
+}
+
+function openImageViewer(src, name) {
+  const root = h('div', { class: 'viewer' });
+  const close = () => { leave(root); popOverlay(entry); };
+  root.append(h('div', { class: 'viewer-bar' }, h('button', { class: 'btn', onClick: close }, icon('x'), t('close')),
+    h('div', { class: 'name' }, name, h('span', { class: 'sub' }, t('preview'))), h('span', { style: { width: '80px' } })),
+  h('div', { class: 'viewer-stage' }, h('img', { src, alt: '' })), h('div', { class: 'viewer-info' }));
+  root.addEventListener('dblclick', close);
+  const entry = { onKey: e => { if (e.key === 'Escape' || e.key === ' ') { e.preventDefault(); close(); } } };
+  pushOverlay(entry);
+  $('#overlay-root').append(root);
+}

@@ -11,10 +11,8 @@ from PIL import Image, ImageDraw
 # Add current directory to path for imports
 sys.path.insert(0, str(Path(__file__).parent))
 
-# Importing app builds the (hidden) Tk window but does not start the app.
-import app  # noqa: E402
-
-app.root.withdraw()
+# core holds the image/EXIF logic with no UI, so importing it opens nothing.
+import core as app  # noqa: E402
 
 # Default: the camera's working directory
 DEFAULT_DIR = Path(r"C:\Users\Koshi\Pictures\Wireless Transmitter Utility\Z50_2 2024920\DCIM\100NZ502")
@@ -34,7 +32,8 @@ if jpg_files:
         print(f"     {key}: {value}")
 
     # Test font loading
-    font_file = app.get_effective_detail_font()
+    fonts = app.load_available_fonts()
+    font_file = app.DEFAULT_DETAIL_FONT if app.DEFAULT_DETAIL_FONT in fonts else (fonts[0] if fonts else app.DEFAULT_DETAIL_FONT)
     font = app.load_detail_font(font_file, 20)
     print(f"[ok] Font {font_file}: {getattr(font, 'path', 'default font')}")
 
@@ -59,5 +58,3 @@ if jpg_files:
         print(f"[fail] Error drawing text: {e}")
 else:
     print(f"[fail] No JPG files found in {target}")
-
-app.root.destroy()

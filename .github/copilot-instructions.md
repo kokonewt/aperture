@@ -1,110 +1,64 @@
 # Aperture - AI Coding Instructions
 
 ## Project Overview
-**Aperture** is a Windows desktop application for batch-processing camera images (JPGs) with aspect ratio normalization and managing raw Nikon NEF files. Built with Tkinter, it provides a modern dark-themed UI with drag-and-drop support for image processing workflows.
+**Aperture** is a personal Windows desktop app for a Nikon Z50 II workflow: import JPG+NEF pairs from the SD card, frame (white border) and optionally stamp shooting details onto Lightroom exports at Instagram ratios, stitch several photos into one, edit EXIF shooting info, and clean up RAW files whose JPG was culled.
+
+The UI is an HTML/CSS/JS front end in a **pywebview** window (WebView2 on Windows). The design is flat and minimal, following Apple's design principles without copying Apple's look. Python does all file and image work.
+
+Layout, from left to right: **rail** (views) | **library panel** (photo list, resizable and collapsible) | **toolbar** over the **canvas** (the photo being worked on, always central) and the **inspector** (settings for the current mode). The primary action sits at the top right of the toolbar, and the Frame / Stitch / Info switch is centred in it.
 
 ## Architecture
 
-### Single-File Monolith with Clear Functional Layers
-The entire application is in [app.py](app.py). Structure (top-to-bottom):
-1. **UI Components** (lines 1-140): Custom widgets (`ToggleSwitch`, `modern_button`, `create_drop_zone`)
-2. **Image Processing** (lines 190-225): `process_images()` - resizes JPGs to aspect ratios
-3. **NEF Management** (lines 227-260): `match_nefs()` and `move_nefs()` - organizes raw files
-4. **Window Setup** (lines 262-334): Tkinter root with drop zone, buttons, toggle switch
+| File | Role |
+|------|------|
+| [core.py](../core.py) | All non-UI logic: folders, EXIF read/write, border/stamp/stitch rendering, settings, SD transfer, RAW matching, Recycle Bin. No UI imports, safe to import from tests and scripts. |
+| [app.py](../app.py) | pywebview entry point: local media HTTP server, the `Api` class exposed to JS, background tasks, folder/SD watchers, window events. |
+| [ui/index.html](../ui/index.html) | App shell: rail, panel, toolbar, canvas, inspector, overlay and toast roots. Loads the scripts below in order. |
+| [ui/js/base.js](../ui/js/base.js) | Shared state `S`, the `h()`/`add()`/`fill()` DOM helpers, i18n (`t`, `tn`), constants, `call()` to Python, motion helpers (`navigate()` view transitions, `leave()`). |
+| [ui/js/controls.js](../ui/js/controls.js) | Reusable controls: segmented, section, switch/slider/nav rows, reveal and disclosure, ratio picker, dialogs, menus, toasts. |
+| [ui/js/library.js](../ui/js/library.js) | Rail, library panel (tiles, selection, filter, zoom, resizer), list loading and deletion. |
+| [ui/js/canvas.js](../ui/js/canvas.js) | Toolbar, the canvas stage (morphing frame, cross-fade, compare), live preview, empty-state guides, full-screen viewer. |
+| [ui/js/inspector.js](../ui/js/inspector.js) | Frame / Stitch / Info inspectors and the Captures/Exports details panel, plus the map sheet. |
+| [ui/js/pages.js](../ui/js/pages.js) | Full-width pages (Welcome, Import, Settings) and the first-run tour. |
+| [ui/js/main.js](../ui/js/main.js) | Boot, theme and layout, view/mode switching, Python event handlers, keyboard shortcuts, drag and drop. |
+| [ui/styles.css](../ui/styles.css) | Flat design system: surface tokens (`--bg`, `--panel`, `--raised*`, `--text*`), accent tokens set by `data-accent`, motion tokens (`--ease-out`, `--t1..3`). |
+| [ui/icons.js](../ui/icons.js), [ui/map.js](../ui/map.js) | Inline SVG icons; the small tile map used by the Info tab. |
+| [locales/en.json](../locales/en.json), [locales/jp.json](../locales/jp.json) | UI strings. Keys ending `_one` are English singular forms; `{name}` placeholders must match between languages. |
 
-### Key Hardcoded Paths
-- **Working directory**: `C:\Users\Koshi\Pictures\Wireless Transmitter Utility\Z50_2 2024920\DCIM\100NZ502`
-- **NEF subdirectory**: `{WORK_DIR}/NEFs` (created if missing)
-- **Output directory**: `{WORK_DIR.parent}/Edited/Bordered` (created if missing)
+### Folder layout (derived from the user-chosen root)
+- `ROOT/100NZ502`: camera captures (JPG); RAW files in `ROOT/100NZ502/NEFs`
+- `ROOT/Edited`: Lightroom exports; framed output in `ROOT/Edited/Bordered`
+- The SD card is found by scanning removable drives for `DCIM/100NZ502`.
 
-These are intentionally hardcoded in production for this specific camera/folder setup.
+Settings live in `%USERPROFILE%/AppData/Local/Aperture/settings.json` (`core.load_settings` / `core.save_settings`, normalized by `core.normalize_settings`).
+
+## How Python and JS talk
+- JS calls Python through `window.pywebview.api.<method>()` (wrapped as `call()` in `ui/js/base.js`). Every public method of `Api` is exposed, so keep helpers and attributes private (leading underscore).
+- Python pushes events to JS with `Api._emit(name, payload)`, which calls `window.Aperture.onEvent`. Events: `task` (export/import progress and completion), `folders` (a watched folder changed), `sd` (card inserted/removed), `dropped` (files dropped on the window).
+- Images reach the page as URLs on the local `MediaServer` (`/thumb`, `/view`, `/preview`), never as base64.
+- Long work (export, import) runs through `Api._run_task` on a worker thread; only one task runs at a time and it can be cancelled.
 
 ## Critical Patterns
+- Use `core.resource_path()` for bundled files so paths work both in dev and in the PyInstaller bundle (`sys._MEIPASS`).
+- Open photos with `core.open_image_upright()` so EXIF orientation is applied.
+- Save JPEGs with `core.save_jpeg_with_metadata()` so EXIF carries over to output files.
+- Output names are fixed: `{stem}{_45|_1191|_169|_11}[_Stamped][_cmp]{ext}` and `DSC_{num}_Stacked[_cmp].jpg`. The Edited view's "exported" badges depend on them.
+- SD import copies each NEF before its JPG and writes to `<name>.part` first, so an interrupted import never leaves a JPG whose NEF is missing.
+- Deleting goes to the Recycle Bin (`core.send_to_recycle_bin`); deleting permanently needs a second confirmation in the UI.
+- Metadata editing only supports JPG/JPEG.
 
-### Resource Path Resolution
-Use `resource_path()` for all image/font resources:
-```python
-icon_path = Path(resource_path("resources/icons/tray.png"))
-```
-This works in both dev mode and PyInstaller bundles (uses `sys._MEIPASS` when frozen).
-
-### Image Processing Logic
-Aspect ratio normalization in `process_images()`:
-- Default: **4:5 ratio** (portrait Instagram format)
-- Wide mode: **1.91:1 ratio** (Instagram stories)
-- Algorithm: Adds white letterbox/pillarbox padding (never crops)
-- Reads toggle state: `wide_var.get()` (BooleanVar synced to UI toggle)
-
-### Custom Font System
-Font initialization is deferred until root window exists. If `CUSTOM_FONT_NAME` font is unavailable:
-- Falls back to Arial automatically
-- Prints helpful console messages with installation instructions
-- Fonts are stored in `resources/fonts/` and loaded at runtime
-
-### Tkinter DnD Integration
-Drop zone uses `tkinterdnd2` library:
-- `event.data` can be `"{file1} {file2}"` format (curly-braced) or plain paths
-- Parser: `files = [f.strip("{}") for f in raw.split("} {")]`
-- Triggers `process_images()` directly on drop
-
-### Custom Widget: ToggleSwitch
-Animated toggle with rotating icon (`arrow.png`):
-- `_animate()` uses `self.after()` for smooth 60fps animation
-- Knob rotates 0Åã-360Åã and slides across track
-- BooleanVar synchronization via `variable.trace_add()` with fallback to old `trace()` API
-
-## Build & Deployment
-
-### PyInstaller Build (Windows)
-Run `buildApp.bat` - executes:
-```batch
-pyinstaller --noconsole --onefile --icon=icon.ico \
-  --add-data "resources/icons;resources/icons" \
-  --add-data "resources/fonts;resources/fonts" app.py
-```
-
-**Key flags**:
-- `--noconsole`: No Windows console window
-- `--onefile`: Single .exe (slower startup, easier distribution)
-- `--add-data`: Bundles resource folders (icon/font paths must match in code)
-
-**Generated artifacts** in `dist/`:
-- `app.exe` - Final executable
-- `build/` - Intermediate compilation files (app.spec references)
-
-## Developer Workflows
-
-### Running Locally
+## Running and building
 ```powershell
-python app.py  # Requires: tkinter, tkinterdnd2, PIL, sv-ttk (optional)
+pip install pywebview pillow piexif geocoder
+python app.py                    # set APERTURE_DEVTOOLS=1 to open the web inspector
+buildApp.bat                     # PyInstaller build from app.spec (bundles ui, locales, fonts, icon)
+python test_details.py <jpg>     # quick EXIF and stamp-font check
 ```
 
-### Testing Image Processing
-- Create dummy `resources/icons/` with PNG files (16x16 minimum)
-- Use `resources/fonts/Righteous.ttf` if custom font enabled
-- Image output goes to `{WORK_DIR.parent}/Edited/Bordered/` (modify hardcoded paths for testing)
-
-### Common Modifications
-1. **Change aspect ratios**: Edit line 215 (`target_ratio = 1.91 if use_wide else 4 / 5`)
-2. **Add UI buttons**: Duplicate `modern_button()` call pattern
-3. **Change folder paths**: Edit `WORK_DIR`, `NEF_DIR`, `OUTPUT_DIR` (lines 184-187)
-4. **Customize colors**: Update hex values in `create_drop_zone()`, `ToggleSwitch`, `modern_button()`
-
-## External Dependencies
-- **tkinterdnd2**: Drag-and-drop support (Windows-specific)
-- **Pillow (PIL)**: Image processing (`Image`, `ImageTk`, `ImageFont`)
-- **sv-ttk**: Optional modern dark theme
-- **tkinter**: Built-in Python GUI library
-
-No database, API, or network dependencies. All operations are file-system local.
-
-## Error Handling Patterns
-- **Missing icons**: `load_icon()` returns `None`, UI renders without icons (graceful degradation)
-- **Missing fonts**: Falls back to Arial with console log
-- **Missing directories**: `Path.mkdir(exist_ok=True, parents=True)` used throughout
-- **File operations**: No try-catch wrapping; errors will raise to user (intentional for debugging)
-
-## Testing Considerations
-- Mock hardcoded paths via environment variables if needed for CI/test
-- Window-based testing requires Windows display (xvfb or similar for headless)
-- Drag-and-drop testing requires actual file system
+## Conventions
+- Single `main` branch; commit directly to it.
+- Every new UI string goes in both locale files.
+- Change colours through the CSS variables in `styles.css` (`--accent` and friends), not inline. Accents are chosen in Settings (`sun`, `coral`, `mint`, `sky`, `violet`, `graphite`; see `core.ACCENTS`).
+- Motion: animate only `transform`/`opacity` (and the canvas frame's size), keep durations at or under `--t3` (280ms), ease out, and don't animate repeated keyboard actions. `prefers-reduced-motion` turns motion off globally.
+- Never leave a pane blank: an empty list or empty selection shows a guide with the next step as a button.
+- Use `h()`/`add()`/`fill()` to build DOM; they skip `null`/`false` children. `replaceChildren`/`append` would print them as text.

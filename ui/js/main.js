@@ -1,0 +1,273 @@
+'use strict';
+/* Boot, layout, navigation, events from Python, keyboard and drag & drop. */
+
+async function boot() {
+  const b = await api().bootstrap();
+  S.settings = b.settings; S.paths = b.paths; S.fonts = b.fonts; S.ratios = b.ratios;
+  S.detailKeys = b.detail_keys; S.version = b.version;
+  if (b.busy) S.task = { kind: b.busy, fraction: 0, done: 0, total: 0, name: '' };
+  if (b.dropped && b.dropped.length) S.view = 'dropped';
+  await loadLocale(S.settings.app_language);
+  injectFontFaces();
+  applyTheme();
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme);
+  document.documentElement.style.setProperty('--tile', (S.settings.tile_size || 112) + 'px');
+  bindGlobalEvents();
+  bindPanelResizer();
+  S.ui.enterAnim = true;
+  S.ui.pageEnter = true;
+  await refreshEverything();
+  document.body.classList.add('ready');
+  if (S.paths.root_ok && !S.settings.tour_done) setTimeout(startTour, 700);
+}
+
+async function refreshEverything() {
+  await Promise.all([loadCounts(), loadList(S.view), refreshSd(false), refreshRaws()]);
+  renderAll();
+}
+
+
+function injectFontFaces() {
+  const css = S.fonts.map((f, i) => `@font-face{font-family:"af-${i}";src:url("/fonts/${encodeURIComponent(f.file)}");font-display:swap}`).join('\n');
+  document.head.append(h('style', null, css));
+}
+const fontFamily = file => { const i = S.fonts.findIndex(f => f.file === file); return i < 0 ? '' : `"af-${i}"`; };
+const fontName = file => (S.fonts.find(f => f.file === file) || { name: file }).name;
+
+function applyTheme() {
+  const pref = S.settings.theme || 'system';
+  const dark = pref === 'dark' || (pref === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
+  const root = document.documentElement;
+  root.dataset.theme = dark ? 'dark' : 'light';
+  root.dataset.accent = S.settings.accent || 'sun';
+  call('set_appearance', dark, dark ? '#161618' : '#f8f8f6');
+}
+
+/** Which regions exist for the current view: pages use the whole width, library views get all three panes. */
+function applyLayout() {
+  const app = $('#app'), main = $('#main'), work = $('#work');
+  const lib = isLibView();
+  app.style.setProperty('--panel-w-open', (S.settings.panel_width || 296) + 'px');
+  app.classList.toggle('panel-hidden', !lib || !S.settings.panel_open);
+  main.classList.toggle('bare', !lib);
+  work.classList.toggle('no-inspector', !lib);
+}
+
+function renderAll() {
+  tiles.clear();          // cached tiles hold translated text
+  S.ui.modeSeg = null;    // so the mode switch is rebuilt with current labels
+  document.querySelectorAll('[data-i18n]').forEach(el => { el.textContent = t(el.dataset.i18n); });
+  applyLayout();
+  renderRail();
+  renderPanel();
+  renderToolbar();
+  renderCanvas();
+  renderInspector();
+}
+
+// Ask before throwing away unsaved Info edits (selection/mode/view changes reload the form).
+async function guardInfo() {
+  if (S.mode !== 'info' || !S.info || !S.info.dirty || !S.info.dirty.size) return true;
+  const ok = await confirmDialog({ title: t('discard_title'), message: t('discard_msg'), confirm: t('discard'), destructive: true });
+  if (ok) S.info.dirty.clear();
+  return ok;
+}
+
+const listSig = view => (S.lists[view] || []).map(i => `${i.path}|${i.mtime}|${(i.exported || []).join(',')}|${i.has_raw ? 1 : 0}`).join('\n');
+
+async function setView(view) {
+  if (S.view === view) return;
+  if (!await guardInfo()) return;
+  closeMenus();
+  navigate(() => {
+    S.view = view;
+    S.info = null;
+    S.details = null;
+    S.ui.enterAnim = true;
+    S.ui.pageEnter = true;
+    syncStitchOrder();
+    applyLayout();
+    renderRail();
+    renderPanel();
+    renderToolbar();
+    renderCanvas();
+    renderInspector();
+  });
+  if (LIB_VIEWS.includes(view)) {
+    const before = listSig(view);
+    await loadList(view);
+    if (S.view === view && listSig(view) !== before) { renderPanel(); renderToolbar(); renderCanvas(); renderInspector(); }
+  }
+  if (view === 'import') {
+    await Promise.all([refreshSd(false), refreshRaws()]);
+    if (S.view === 'import') renderCanvas();
+    renderRail();
+  }
+}
+
+async function setMode(mode) {
+  if (!isWorkView() || mode === S.mode) { if (S.ui.modeSeg) S.ui.modeSeg.setValue(S.mode); return; }
+  if (!await guardInfo()) { if (S.ui.modeSeg) S.ui.modeSeg.setValue(S.mode); return; }
+  if (S.ui.modeSeg) S.ui.modeSeg.setValue(mode);
+  navigate(() => {
+    S.mode = mode;
+    renderToolbar();
+    renderCanvas();
+    renderInspector();
+  });
+}
+
+async function setSetting(patch, { rerender = true, preview = true } = {}) {
+  if (patch.selected_details) S.settings.selected_details = { ...S.settings.selected_details, ...patch.selected_details };
+  for (const [k, v] of Object.entries(patch)) if (k !== 'selected_details') S.settings[k] = v;
+  if (rerender) renderInspector();
+  if (preview && S.ui.stage && isWorkView() && S.mode !== 'info') { stageLoading(true); schedulePreview(60); }
+  const res = await call('update_settings', patch);
+  if (res) S.settings = res;
+}
+
+async function showExportsAndSelect(outputs) {
+  await setView('exports');
+  await loadList('exports');
+  const present = new Set((S.lists.exports || []).map(i => i.path));
+  const paths = outputs.filter(p => present.has(p));
+  if (paths.length && S.view === 'exports') {
+    renderPanel();
+    selectPaths(paths);
+    const tile = tiles.get(`exports|${paths[0]}`);
+    if (tile) tile.scrollIntoView({ block: 'nearest' });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Events from Python
+// ---------------------------------------------------------------------------
+window.Aperture = {
+  onEvent(name, payload) {
+    try { handlers[name] && handlers[name](payload || {}); } catch (e) { console.error(name, e); }
+  },
+};
+
+const pendingFolderReload = new Set();
+const flushFolderReload = debounce(() => { const v = [...pendingFolderReload]; pendingFolderReload.clear(); reload(v); }, 150);
+
+const handlers = {
+  task(p) {
+    if (p.phase === 'progress') {
+      S.task = { ...(S.task || {}), kind: p.kind, done: p.done, total: p.total, name: p.name, fraction: p.fraction };
+      if (p.kind === 'export') { if (S.ui.exportBtn && S.ui.exportBtn.isConnected) updateExportProgress(); else if (isWorkView()) renderToolbar(); }
+      if (p.kind === 'import' && S.view === 'import') renderCanvas();
+      return;
+    }
+    const kind = p.kind;
+    S.task = null;
+    if (p.error) {
+      confirmDialog({ title: kind === 'import' ? t('import_failed') : t('export_failed'), message: p.error, cancel: null });
+    } else if (kind === 'export') {
+      const r = p.result || {};
+      const n = r.outputs.length;
+      if (n) toast(tn('exported_n', n), { action: { label: t('view'), fn: () => showExportsAndSelect(r.outputs) } });
+      if (r.failures.length) confirmDialog({ title: tn('n_failed', r.failures.length), message: r.failures.slice(0, 8).join('\n'), cancel: null });
+      reload(['exports']);
+    } else if (kind === 'import') {
+      const r = p.result || {};
+      if (r.cancelled) toast(t('import_cancelled', { jpgs: r.jpgs, raws: r.nefs }), { kind: 'info' });
+      else toast(t('import_done', { jpgs: r.jpgs, raws: r.nefs }), { action: { label: t('nav_captures'), fn: () => setView('captures') } });
+      if (r.failures.length) confirmDialog({ title: tn('n_failed', r.failures.length), message: r.failures.slice(0, 8).join('\n'), cancel: null });
+      refreshSd(false).then(() => reload(['captures', 'raws']));
+    }
+    if (isWorkView()) renderToolbar();
+    if (S.view === 'import') renderCanvas();
+  },
+  folders(p) {
+    for (const v of p.changed || []) pendingFolderReload.add(v);
+    if ((p.changed || []).includes('captures') || (p.changed || []).includes('raws')) refreshSd(false).then(renderRail);
+    flushFolderReload();
+  },
+  async sd() {
+    await refreshSd(true);
+    renderRail();
+    if (S.view === 'import') renderCanvas();
+  },
+  async dropped(p) {
+    if (!p.added) { toast(t('drop_nothing'), { kind: 'info' }); return; }
+    await loadCounts();
+    await loadList('dropped');
+    S.sel.dropped = new Set(S.lists.dropped.map(i => i.path));
+    S.focus.dropped = S.lists.dropped.length ? S.lists.dropped[0].path : null;
+    if (S.mode === 'info') S.mode = 'frame';
+    S.info = null;
+    if (S.view !== 'dropped') await setView('dropped');
+    else renderAll();
+    syncStitchOrder();
+    toast(tn('dropped_added', p.added), { kind: 'info', iconName: 'tray' });
+  },
+};
+
+// ---------------------------------------------------------------------------
+// Keyboard, drag & drop
+// ---------------------------------------------------------------------------
+function isTyping(el) {
+  return el && (el.tagName === 'INPUT' && !['checkbox', 'range', 'radio'].includes(el.type) || el.tagName === 'TEXTAREA' || el.isContentEditable);
+}
+
+function bindGlobalEvents() {
+  document.addEventListener('keydown', e => {
+    if (S.overlays.length) { const top = S.overlays[S.overlays.length - 1]; if (top.onKey) top.onKey(e); return; }
+    const typing = isTyping(e.target);
+    const ctrl = e.ctrlKey || e.metaKey;
+    const key = e.key.toLowerCase();
+    if (e.key === 'F5' || (ctrl && key === 'r')) {
+      e.preventDefault();
+      if (isLibView()) reload([S.view]);
+      else if (S.view === 'import') Promise.all([refreshSd(false), refreshRaws()]).then(() => { renderCanvas(); renderRail(); });
+      return;
+    }
+    if (ctrl && ['1', '2', '3'].includes(e.key)) { e.preventDefault(); setMode(MODES[Number(e.key) - 1]); return; }
+    if (ctrl && e.key === 'Enter') { e.preventDefault(); runExport(); return; }
+    if (ctrl && key === 's') { e.preventDefault(); saveInfo(); return; }
+    if (ctrl && e.key === ',') { e.preventDefault(); setView('settings'); return; }
+    if (ctrl && key === 'b') { e.preventDefault(); if (isLibView()) togglePanel(); return; }
+    if (ctrl && (e.key === '=' || e.key === '+' || e.key === '-')) {
+      e.preventDefault();
+      const size = clamp((S.settings.tile_size || 112) + (e.key === '-' ? -16 : 16), 72, 220);
+      setSetting({ tile_size: size }, { rerender: false, preview: false });
+      document.documentElement.style.setProperty('--tile', size + 'px');
+      renderPanelFoot();
+      return;
+    }
+    if (typing) { if (e.key === 'Escape') e.target.blur(); return; }
+    if (!isLibView()) return;
+    if (ctrl && key === 'a') { e.preventDefault(); guardInfo().then(ok => ok && selectAll()); return; }
+    if (e.key === 'Escape') { guardInfo().then(ok => ok && clearSelection()); return; }
+    const arrows = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+    if (arrows[e.key]) { e.preventDefault(); const shift = e.shiftKey; guardInfo().then(ok => ok && moveFocus(...arrows[e.key], shift)); return; }
+    if (e.key === '[' || e.key === ']') { e.preventDefault(); stepCurrent(e.key === ']' ? 1 : -1); return; }
+    if (key === 'c' && !ctrl && S.ui.stage && isWorkView() && S.mode === 'frame') { S.ui.stage.root.classList.add('comparing'); return; }
+    if (e.key === ' ' || e.key === 'Enter') {
+      e.preventDefault();
+      const cur = currentItem();
+      if (cur) openViewer(S.view, cur.path);
+      return;
+    }
+    if (e.key === 'Delete' && S.sel[S.view].size && S.view !== 'dropped') { e.preventDefault(); deleteItems(S.view, [...S.sel[S.view]]); }
+  });
+  document.addEventListener('keyup', e => {
+    if (e.key.toLowerCase() === 'c' && S.ui.stage) S.ui.stage.root.classList.remove('comparing');
+  });
+  window.addEventListener('blur', () => { if (S.ui.stage) S.ui.stage.root.classList.remove('comparing'); });
+
+  document.addEventListener('contextmenu', e => { if (!isTyping(e.target)) e.preventDefault(); });
+
+  const overlay = $('#drop-overlay');
+  let depth = 0;
+  const hasFiles = e => e.dataTransfer && [...e.dataTransfer.types].includes('Files');
+  window.addEventListener('dragenter', e => { if (hasFiles(e)) { depth++; overlay.classList.add('on'); } });
+  window.addEventListener('dragleave', e => { if (hasFiles(e)) { depth = Math.max(0, depth - 1); if (!depth) overlay.classList.remove('on'); } });
+  window.addEventListener('dragover', e => { if (hasFiles(e)) e.preventDefault(); });
+  window.addEventListener('drop', () => { depth = 0; overlay.classList.remove('on'); }, true);
+}
+
+// Start once every script has loaded and the Python bridge is ready.
+if (window.pywebview && window.pywebview.api && window.pywebview.api.bootstrap) boot();
+else window.addEventListener('pywebviewready', boot, { once: true });
