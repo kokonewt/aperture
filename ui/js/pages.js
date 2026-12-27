@@ -55,11 +55,7 @@ function renderImport() {
     sd.connected ? null : h('button', { class: 'btn', onClick: async () => { await refreshSd(false); renderCanvas(); renderRail(); } }, icon('refresh'), t('rescan')))]);
 
   if (importing) {
-    const pct = Math.round((S.task.fraction || 0) * 100);
-    add(hero, [h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
-      h('div', { class: 'task-line' }, h('span', null, S.task.name ? t('copying_name', { name: S.task.name }) : t('copying')),
-        h('span', { class: 'mono' }, `${Math.min(S.task.done + 1, S.task.total || 1)} / ${S.task.total || '?'} \u00b7 ${pct}%`)),
-      h('div', { class: 'progress' }, h('div', { style: { width: pct + '%' } }))),
+    add(hero, [importProgress(),
     h('button', { class: 'btn', onClick: () => call('cancel_task') }, t('cancel'))]);
   } else if (sd.connected && sd.error) {
     hero.append(h('div', { class: 'hero-sub', style: { color: 'var(--bad)' } }, sd.error));
@@ -133,6 +129,11 @@ async function cleanRaws() {
 // ---------------------------------------------------------------------------
 function renderSettings() {
   const s = S.settings;
+  S.ui.samples = [];
+  const stampSample = printSample({ stamped: true, add_border: false, ratio: '1:1' });
+  const borderSample = printSample({ add_border: true });
+  // Bottom size applies to 1:1 and side size to photos padded at the sides, so each slider gets a shape it changes.
+  const scrubText = (patch, ratio) => { if (stampSample) stampSample.overrides.ratio = ratio; scrubSetting(patch); };
   const swatches = h('div', { class: 'swatches' }, Object.entries(ACCENTS).map(([name, color]) => {
     const b = h('button', { class: 'swatch' + (s.accent === name ? ' on' : ''), title: t('accent_' + name), style: { background: name === 'graphite' ? 'var(--text)' : color }, dataset: { accent: name } });
     b.addEventListener('click', () => {
@@ -166,6 +167,7 @@ function renderSettings() {
           { value: 'system', label: t('theme_system') }, { value: 'light', label: t('theme_light') }, { value: 'dark', label: t('theme_dark') },
         ], s.theme, v => { S.settings.theme = v; applyTheme(); setSetting({ theme: v }, { rerender: false, preview: false }); }, 'small'))),
       h('div', { class: 'row' }, h('span', { class: 'label' }, t('accent')), swatches),
+      switchRow(t('print_effects'), s.print_effects, v => setSetting({ print_effects: v }, { rerender: false, preview: false }), t('print_effects_sub')),
       h('div', { class: 'row' }, h('span', { class: 'label' }, t('language')),
         h('div', { style: { width: '250px' } }, segmented([
           { value: 'EN', label: 'English' }, { value: 'JP', label: '\u65e5\u672c\u8a9e' },
@@ -175,14 +177,15 @@ function renderSettings() {
       v => setSetting({ selected_details: { [k]: v } }, { rerender: false, preview: false })))),
     { foot: t('stamp_details_footer') }),
 
-    section(t('stamp_text'), h('div', { class: 'card' },
+    section(t('stamp_text'), h('div', { class: 'card' }, stampSample,
       navRow(t('font'), fontName(s.detail_font), e => showFontMenu(e.currentTarget), { valueStyle: { fontFamily: fontFamily(s.detail_font), fontSize: '15px' } }),
-      sliderRow(t('bottom_text_size'), s.font_size_bottom, 1, 5, 0.1, v => setSetting({ font_size_bottom: v }, { rerender: false, preview: false })),
-      sliderRow(t('side_text_size'), s.font_size_left, 1, 5, 0.1, v => setSetting({ font_size_left: v }, { rerender: false, preview: false }))),
+      navRow(t('import_fonts'), null, () => importFonts()),
+      sliderRow(t('bottom_text_size'), s.font_size_bottom, 1, 5, 0.1, v => setSetting({ font_size_bottom: v }, { rerender: false, preview: false }), { onScrub: v => scrubText({ font_size_bottom: v }, '1:1') }),
+      sliderRow(t('side_text_size'), s.font_size_left, 1, 5, 0.1, v => setSetting({ font_size_left: v }, { rerender: false, preview: false }), { onScrub: v => scrubText({ font_size_left: v }, '1.91:1') })),
     { foot: t('stamp_text_footer') }),
 
-    section(t('set_border'), h('div', { class: 'card' },
-      sliderRow(t('border_width'), s.padding_percent, 1, 10, 0.1, v => setSetting({ padding_percent: v }, { rerender: false, preview: false })))),
+    section(t('set_border'), h('div', { class: 'card' }, borderSample,
+      sliderRow(t('border_width'), s.padding_percent, 1, 10, 0.1, v => setSetting({ padding_percent: v }, { rerender: false, preview: false }), { onScrub: v => scrubSetting({ padding_percent: v }) }))),
 
     section(t('help'), h('div', { class: 'card' },
       navRow(t('show_tips'), null, () => startTour(), { iconName: 'help' }),

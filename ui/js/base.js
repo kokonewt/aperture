@@ -103,7 +103,7 @@ const S = {
   view: 'edited', mode: 'frame', filter: 'all',
   lists: {}, meta: {}, counts: {}, sel: {}, anchor: {}, focus: {},
   title: '', stitchOrder: [], task: null, sd: null, raws: null, info: null, details: null,
-  overlays: [], ui: {},
+  overlays: [], ui: {}, fresh: new Set(),
 };
 for (const v of LIB_VIEWS) { S.lists[v] = []; S.sel[v] = new Set(); S.anchor[v] = null; S.focus[v] = null; }
 

@@ -28,7 +28,7 @@ function ratioSection() {
 
 function finishSection() {
   const s = S.settings;
-  const slider = reveal(s.add_border, sliderRow(t('border_width'), s.padding_percent, 1, 10, 0.1, v => setSetting({ padding_percent: v }, { rerender: false })));
+  const slider = reveal(s.add_border, sliderRow(t('border_width'), s.padding_percent, 1, 10, 0.1, v => setSetting({ padding_percent: v }, { rerender: false }), { onScrub: v => scrubSetting({ padding_percent: v }) }));
   return section(t('finish'), h('div', { class: 'card' },
     switchRow(t('add_border'), s.add_border, v => { slider.classList.toggle('open', v); setSetting({ add_border: v }, { rerender: false }); }),
     slider,
@@ -47,8 +47,22 @@ function frameInspector() {
   return [ratioSection(), look, stampBox, finishSection()];
 }
 
+/** Say when a text-size slider can't change this photo: the other one applies, or the text already fills the width. */
+function showTextFit(fit = S.ui.textFit) {
+  S.ui.textFit = fit;
+  for (const [slot, row] of Object.entries(S.ui.textRows || {})) {
+    const other = !!(fit && fit.slot && fit.slot !== slot);
+    row.setNote(other ? t('text_size_unused') : fit && fit.slot && fit.shrunk ? t('text_size_max') : '', other);
+  }
+}
+
 function stampSection() {
   const s = S.settings;
+  S.ui.textRows = {
+    bottom: sliderRow(t('bottom_text_size'), s.font_size_bottom, 1, 5, 0.1, v => setSetting({ font_size_bottom: v }, { rerender: false }), { onScrub: v => scrubSetting({ font_size_bottom: v }) }),
+    side: sliderRow(t('side_text_size'), s.font_size_left, 1, 5, 0.1, v => setSetting({ font_size_left: v }, { rerender: false }), { onScrub: v => scrubSetting({ font_size_left: v }) }),
+  };
+  showTextFit();
   const input = h('input', { type: 'text', value: S.title, placeholder: t('title_placeholder'), spellcheck: 'false', maxlength: 120 });
   input.addEventListener('input', () => { S.title = input.value; schedulePreview(320); });
   const recentBtn = h('button', { class: 'btn ghost icon', title: t('recent_titles') }, icon('clock'));
@@ -68,8 +82,7 @@ function stampSection() {
     section(t('stamp_text'), [
       h('div', { class: 'card' }, navRow(t('font'), fontName(s.detail_font), e => showFontMenu(e.currentTarget), { valueStyle: { fontFamily: fontFamily(s.detail_font) } })),
       h('div', { style: { marginTop: '8px' } }, disclosure('textsize', t('text_size'), h('div', { class: 'card' },
-        sliderRow(t('bottom_text_size'), s.font_size_bottom, 1, 5, 0.1, v => setSetting({ font_size_bottom: v }, { rerender: false })),
-        sliderRow(t('side_text_size'), s.font_size_left, 1, 5, 0.1, v => setSetting({ font_size_left: v }, { rerender: false }))))),
+        S.ui.textRows.bottom, S.ui.textRows.side))),
     ]));
 }
 
@@ -299,10 +312,26 @@ function showRecentTitles(anchor, input) {
 }
 
 function showFontMenu(anchor) {
-  showMenu(anchor, S.fonts.map(f => ({
+  const fonts = S.fonts.map(f => ({
     label: f.name, checked: f.file === S.settings.detail_font, style: { fontFamily: fontFamily(f.file), fontSize: '15px' },
     action: () => { setSetting({ detail_font: f.file }, { rerender: false }); const v = anchor.querySelector('.value'); if (v) { v.textContent = f.name; v.style.fontFamily = fontFamily(f.file); } },
-  })), { align: 'right', header: t('stamp_font') });
+  }));
+  // First, so it isn't hidden below a long list of fonts.
+  showMenu(anchor, [{ label: t('import_fonts'), icon: 'plus', action: () => { importFonts(); } }, 'sep', ...fonts], { align: 'right', header: t('stamp_font') });
+}
+
+/** Pick font files, add them to the list and switch the stamp to the first one. */
+async function importFonts() {
+  const res = await call('import_fonts', t('stamp_fonts'));
+  if (!res) return;
+  S.fonts = res.fonts;
+  injectFontFaces();
+  if (res.imported.length) {
+    await setSetting({ detail_font: res.imported[0] });
+    toast(tn('fonts_imported', res.imported.length, { name: fontName(res.imported[0]) }));
+  }
+  if (S.view === 'settings') renderCanvas();
+  if (res.failures.length) confirmDialog({ title: t('fonts_failed_title'), message: t('fonts_failed_msg') + '\n\n' + res.failures.slice(0, 8).join('\n'), cancel: null });
 }
 
 // ---------------------------------------------------------------------------

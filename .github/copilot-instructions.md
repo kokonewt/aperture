@@ -16,6 +16,7 @@ Layout, from left to right: **rail** (views) | **library panel** (photo list, re
 | [ui/index.html](../ui/index.html) | App shell: rail, panel, toolbar, canvas, inspector, overlay and toast roots. Loads the scripts below in order. |
 | [ui/js/base.js](../ui/js/base.js) | Shared state `S`, the `h()`/`add()`/`fill()` DOM helpers, i18n (`t`, `tn`), constants, `call()` to Python, motion helpers (`navigate()` view transitions, `leave()`). |
 | [ui/js/controls.js](../ui/js/controls.js) | Reusable controls: segmented, section, switch/slider/nav rows, reveal and disclosure, ratio picker, dialogs, menus, toasts. |
+| [ui/js/print.js](../ui/js/print.js) | Print effects (printer on export, scanner on import, developing photos) and the live sample prints in Settings. |
 | [ui/js/library.js](../ui/js/library.js) | Rail, library panel (tiles, selection, filter, zoom, resizer), list loading and deletion. |
 | [ui/js/canvas.js](../ui/js/canvas.js) | Toolbar, the canvas stage (morphing frame, cross-fade, compare), live preview, empty-state guides, full-screen viewer. |
 | [ui/js/inspector.js](../ui/js/inspector.js) | Frame / Stitch / Info inspectors and the Captures/Exports details panel, plus the map sheet. |
@@ -30,7 +31,7 @@ Layout, from left to right: **rail** (views) | **library panel** (photo list, re
 - `ROOT/Edited`: Lightroom exports; framed output in `ROOT/Edited/Bordered`
 - The SD card is found by scanning removable drives for `DCIM/100NZ502`.
 
-Settings live in `%USERPROFILE%/AppData/Local/Aperture/settings.json` (`core.load_settings` / `core.save_settings`, normalized by `core.normalize_settings`).
+Settings live in `%USERPROFILE%/AppData/Local/Aperture/settings.json` (`core.load_settings` / `core.save_settings`, normalized by `core.normalize_settings`). Imported stamp fonts (TTF/OTF) go in the `fonts` folder beside it; resolve any stamp font with `core.font_path()`.
 
 ## How Python and JS talk
 - JS calls Python through `window.pywebview.api.<method>()` (wrapped as `call()` in `ui/js/base.js`). Every public method of `Api` is exposed, so keep helpers and attributes private (leading underscore).
@@ -68,6 +69,7 @@ python test_details.py <jpg>     # quick EXIF and stamp-font check
 - Single `main` branch; commit directly to it.
 - Every new UI string goes in both locale files.
 - Change colours through the CSS variables in `styles.css` (`--accent` and friends), not inline. Accents are chosen in Settings (`sun`, `coral`, `mint`, `sky`, `violet`, `graphite`; see `core.ACCENTS`).
-- Motion: animate only `transform`/`opacity` (and the canvas frame's size), keep durations at or under `--t3` (280ms), ease out, and don't animate repeated keyboard actions. `prefers-reduced-motion` turns motion off globally.
+- Motion: animate only `transform`/`opacity` (and the canvas frame's size), keep durations at or under `--t3` (280ms), ease out, and don't animate repeated keyboard actions. `prefers-reduced-motion` turns motion off globally. The print effects in `print.js` are the one exception to the duration limit: they are decoration, must never block input or work, and stop as soon as the canvas changes (`cancelPrint()`).
+- Sliders show their effect while dragging: pass `onScrub` to `sliderRow` and call `scrubSetting()`, which renders with unsaved values; `onCommit` saves on release.
 - Never leave a pane blank: an empty list or empty selection shows a guide with the next step as a button.
 - Use `h()`/`add()`/`fill()` to build DOM; they skip `null`/`false` children. `replaceChildren`/`append` would print them as text.

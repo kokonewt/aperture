@@ -44,17 +44,21 @@ function switchRow(label, checked, onChange, sub) {
     h('span', { class: 'switch' }, input, h('span', { class: 'track' }), h('span', { class: 'knob' })));
 }
 
-function sliderRow(label, value, min, max, step, onCommit, unit = '%') {
+/** onScrub runs on every movement, onCommit once on release. el.setNote(text, dim) explains a slider that has no (more) effect. */
+function sliderRow(label, value, min, max, step, onCommit, { unit = '%', onScrub = null } = {}) {
   const num = h('span', { class: 'num' }, `${Number(value).toFixed(1)}${unit}`);
   const input = h('input', { class: 'slider', type: 'range', min, max, step, value });
   const paint = () => {
     input.style.setProperty('--pct', `${((input.value - min) / (max - min)) * 100}%`);
     num.textContent = `${Number(input.value).toFixed(1)}${unit}`;
   };
-  input.addEventListener('input', paint);
+  input.addEventListener('input', () => { paint(); if (onScrub) onScrub(Number(input.value)); });
   input.addEventListener('change', () => onCommit(Number(input.value)));
   paint();
-  return h('div', { class: 'row stack' }, h('div', { class: 'slider-line' }, h('span', null, label), num), input);
+  const note = h('div', { class: 'slider-note' });
+  const el = h('div', { class: 'row stack' }, h('div', { class: 'slider-line' }, h('span', null, label), num), input, note);
+  el.setNote = (text, dim = false) => { note.textContent = text || ''; el.classList.toggle('dim', dim); };
+  return el;
 }
 
 function navRow(label, value, onClick, { valueStyle = null, iconName = null } = {}) {

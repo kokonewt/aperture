@@ -16,6 +16,7 @@ async function boot() {
   bindPanelResizer();
   S.ui.enterAnim = true;
   S.ui.pageEnter = true;
+  S.ui.developFirst = true;
   await refreshEverything();
   document.body.classList.add('ready');
   if (S.paths.root_ok && !S.settings.tour_done) setTimeout(startTour, 700);
@@ -23,13 +24,25 @@ async function boot() {
 
 async function refreshEverything() {
   await Promise.all([loadCounts(), loadList(S.view), refreshSd(false), refreshRaws()]);
+  selectFirstPhoto();
   renderAll();
+}
+
+/** Start with the first photo open in the canvas (the caller renders). */
+function selectFirstPhoto() {
+  const first = isWorkView() && !S.sel[S.view].size && visibleItems()[0];
+  if (!first) return;
+  S.sel[S.view].add(first.path);
+  S.focus[S.view] = S.anchor[S.view] = first.path;
+  syncStitchOrder();
 }
 
 
 function injectFontFaces() {
   const css = S.fonts.map((f, i) => `@font-face{font-family:"af-${i}";src:url("/fonts/${encodeURIComponent(f.file)}");font-display:swap}`).join('\n');
-  document.head.append(h('style', null, css));
+  const old = $('#font-faces');
+  if (old) old.remove();
+  document.head.append(h('style', { id: 'font-faces' }, css));
 }
 const fontFamily = file => { const i = S.fonts.findIndex(f => f.file === file); return i < 0 ? '' : `"af-${i}"`; };
 const fontName = file => (S.fonts.find(f => f.file === file) || { name: file }).name;
@@ -121,6 +134,7 @@ async function setSetting(patch, { rerender = true, preview = true } = {}) {
   if (patch.selected_details) S.settings.selected_details = { ...S.settings.selected_details, ...patch.selected_details };
   for (const [k, v] of Object.entries(patch)) if (k !== 'selected_details') S.settings[k] = v;
   if (rerender) renderInspector();
+  if (S.view === 'settings') refreshSamples();
   if (preview && S.ui.stage && isWorkView() && S.mode !== 'info') { stageLoading(true); schedulePreview(60); }
   const res = await call('update_settings', patch);
   if (res) S.settings = res;
@@ -153,20 +167,28 @@ const flushFolderReload = debounce(() => { const v = [...pendingFolderReload]; p
 const handlers = {
   task(p) {
     if (p.phase === 'progress') {
-      S.task = { ...(S.task || {}), kind: p.kind, done: p.done, total: p.total, name: p.name, fraction: p.fraction };
+      S.task = { ...(S.task || {}), kind: p.kind, done: p.done, total: p.total, name: p.name, fraction: p.fraction, photo: p.photo || (S.task || {}).photo };
+      if (p.sheet) queueSheet(p.sheet);
       if (p.kind === 'export') { if (S.ui.exportBtn && S.ui.exportBtn.isConnected) updateExportProgress(); else if (isWorkView()) renderToolbar(); }
-      if (p.kind === 'import' && S.view === 'import') renderCanvas();
+      if (p.kind === 'import' && S.view === 'import') {
+        if (S.ui.importLive && S.ui.importLive.root.isConnected) importProgress(); else renderCanvas();
+      }
       return;
     }
     const kind = p.kind;
     S.task = null;
+    S.ui.importLive = null;
     if (p.error) {
+      finishPrint(false);
       confirmDialog({ title: kind === 'import' ? t('import_failed') : t('export_failed'), message: p.error, cancel: null });
     } else if (kind === 'export') {
       const r = p.result || {};
       const n = r.outputs.length;
-      if (n) toast(tn('exported_n', n), { action: { label: t('view'), fn: () => showExportsAndSelect(r.outputs) } });
-      if (r.failures.length) confirmDialog({ title: tn('n_failed', r.failures.length), message: r.failures.slice(0, 8).join('\n'), cancel: null });
+      for (const path of r.outputs) S.fresh.add(path);
+      finishPrint(n > 0).then(() => {
+        if (n) toast(tn('exported_n', n), { action: { label: t('view'), fn: () => showExportsAndSelect(r.outputs) } });
+        if (r.failures.length) confirmDialog({ title: tn('n_failed', r.failures.length), message: r.failures.slice(0, 8).join('\n'), cancel: null });
+      });
       reload(['exports']);
     } else if (kind === 'import') {
       const r = p.result || {};

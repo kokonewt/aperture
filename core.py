@@ -5,6 +5,7 @@ Everything here is UI-independent and safe to call from worker threads. The wind
 """
 import ctypes as ct
 import functools
+import io
 import math
 import os
 import re
@@ -65,6 +66,7 @@ RATIO_SUFFIXES = {
     "1:1": "_11",
 }
 
+FONT_EXTENSIONS = (".ttf", ".otf")
 DETAIL_FONTS = []
 DEFAULT_DETAIL_FONT = "RobotoCondensed.ttf"
 
@@ -262,27 +264,77 @@ def resource_path(relative_path):
     return os.path.join(base_path, relative_path)
 
 
+def user_fonts_dir():
+    """Imported fonts live next to the settings, so they survive app updates."""
+    return SETTINGS_DIR / "fonts"
+
+
+def font_path(font_file):
+    """Full path of a stamp font: bundled fonts first, then imported ones."""
+    bundled = Path(resource_path("resources/fonts")) / font_file
+    return bundled if bundled.is_file() else user_fonts_dir() / font_file
+
+
 @functools.lru_cache(maxsize=256)
 def load_detail_font(font_file, size):
-    """Load (and cache) a bundled TrueType font at a given pixel size.
+    """Load (and cache) a stamp font at a given pixel size.
 
     The stamp layout shrinks the font one size at a time until the text fits; caching
     avoids re-reading the font file from disk on every step.
     """
     try:
-        return ImageFont.truetype(resource_path(f"resources/fonts/{font_file}"), size)
+        return ImageFont.truetype(str(font_path(font_file)), size)
     except Exception as e:
         debug(f"Failed to load font {font_file} at size {size}: {e}")
         return ImageFont.load_default()
 
 
 def load_available_fonts():
-    """Scan resources/fonts directory for .ttf files."""
+    """List the bundled and imported stamp fonts."""
     global DETAIL_FONTS
-    fonts_dir = Path(resource_path("resources/fonts"))
-    if fonts_dir.exists():
-        DETAIL_FONTS = sorted([f.name for f in fonts_dir.glob("*.ttf")])
+    names = {}
+    for folder in (Path(resource_path("resources/fonts")), user_fonts_dir()):
+        for file in list_files_with_ext(folder, FONT_EXTENSIONS):
+            names.setdefault(file.name.lower(), file.name)
+    DETAIL_FONTS = sorted(names.values(), key=str.lower)
     return DETAIL_FONTS
+
+
+def import_font(source):
+    """Copy a font file into the user's font folder and return its file name there.
+
+    Raises ValueError when it isn't a usable TTF/OTF font. An existing font is never
+    overwritten: the same file is reused, a different one with that name gets a number.
+    """
+    source = Path(source)
+    if source.suffix.lower() not in FONT_EXTENSIONS:
+        raise ValueError("not a TTF or OTF font")
+    data = source.read_bytes()
+    try:
+        ImageFont.truetype(io.BytesIO(data), 20).getbbox("Aperture 0123")
+    except Exception as e:
+        raise ValueError("not a readable font") from e
+
+    known = {name.lower(): name for name in load_available_fonts()}
+    name, number = source.name, 2
+    while name.lower() in known:
+        existing = known[name.lower()]
+        if font_path(existing).read_bytes() == data:
+            return existing
+        name = f"{source.stem} {number}{source.suffix}"
+        number += 1
+
+    folder = user_fonts_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    part = folder / f"{name}.part"
+    try:
+        part.write_bytes(data)
+        os.replace(part, folder / name)
+    finally:
+        part.unlink(missing_ok=True)
+    load_detail_font.cache_clear()
+    load_available_fonts()
+    return name
 
 
 # ----------------------------------------------------------------------
@@ -896,11 +948,13 @@ def _fit_image(img, scaled_w, scaled_h):
     return img.resize((scaled_w, scaled_h), Image.Resampling.LANCZOS)
 
 
-def render_ratio_image(file, settings, max_size=None):
+def render_ratio_image(file, settings, max_size=None, layout=None):
     """Pad one photo to the selected ratio, optionally stamped, bordered and compressed.
 
     max_size downsizes the source first (for fast previews; stamp sizes are relative,
     so the preview matches the full-size result). Returns (image, output_path).
+    layout: optional dict filled with which text size applies ("bottom" or "side") and
+    whether the text had to shrink to fit.
     """
     file = Path(file)
     img = load_preview_source(file, max_size) if max_size else open_image_upright(file)
@@ -943,6 +997,7 @@ def render_ratio_image(file, settings, max_size=None):
             font_size = max(10, int(new_h * (settings["font_size_bottom"] / 100.0)))
         else:
             font_size = max(10, int(new_w * (settings["font_size_left"] / 100.0)))
+        requested_size = font_size
         font = load_detail_font(detail_font_file, font_size)
         debug(f"{file.name}: {selected_ratio} {w}x{h} -> {new_w}x{new_h}, font {font_size}px")
 
@@ -1068,6 +1123,10 @@ def render_ratio_image(file, settings, max_size=None):
             if right_text:
                 draw_commands.append((right_text, (line_right - right_w, y), font))
 
+        if layout is not None and draw_commands:
+            uses_bottom = selected_ratio in ("1:1", "16:9") or has_bottom_padding
+            layout.update(slot="bottom" if uses_bottom else "side", shrunk=font_size < requested_size)
+
     offset_x = offset_y = 0
     if settings["add_border"]:
         new_img, offset_x, offset_y = add_white_border(new_img, settings["padding_percent"])
@@ -1190,6 +1249,7 @@ def default_settings():
         "panel_width": 296,      # library panel width (px)
         "panel_open": True,
         "tour_done": False,      # first-run tips seen
+        "print_effects": True,   # printer, scanner and developing animations
         "window": None,
     }
 
@@ -1221,7 +1281,7 @@ def normalize_settings(raw):
         settings["ratio"] = raw["ratio"]
     elif "wide_ratio" in raw:  # settings from very old versions
         settings["ratio"] = "1.91:1" if raw["wide_ratio"] else "4:5"
-    for key in ("stamped", "add_border", "compress", "panel_open", "tour_done"):
+    for key in ("stamped", "add_border", "compress", "panel_open", "tour_done", "print_effects"):
         if isinstance(raw.get(key), bool):
             settings[key] = raw[key]
     details = raw.get("selected_details")
@@ -1230,7 +1290,7 @@ def normalize_settings(raw):
             if isinstance(details.get(key), bool):
                 settings["selected_details"][key] = details[key]
     font = raw.get("detail_font")
-    if isinstance(font, str) and (font in DETAIL_FONTS or (not DETAIL_FONTS and font.lower().endswith(".ttf"))):
+    if isinstance(font, str) and (font in DETAIL_FONTS or (not DETAIL_FONTS and font.lower().endswith(FONT_EXTENSIONS))):
         settings["detail_font"] = font
     settings["font_size_bottom"] = _clamp_number(raw.get("font_size_bottom"), 1, 5, settings["font_size_bottom"])
     settings["font_size_left"] = _clamp_number(raw.get("font_size_left"), 1, 5, settings["font_size_left"])

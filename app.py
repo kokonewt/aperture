@@ -19,7 +19,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor
 from concurrent.futures import wait as futures_wait
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import webview
 from webview.dom import DOMEventHandler
@@ -31,9 +31,11 @@ APP_VERSION = "5.0"
 
 UI_DIR = Path(core.resource_path("ui"))
 LOCALES_DIR = Path(core.resource_path("locales"))
-FONTS_DIR = Path(core.resource_path("resources/fonts"))
 
 PREVIEW_MAX = 1100      # px, long side of live previews
+SHEET_MAX = 900         # px, long side of the finished exports shown by the print animation
+RENDER_KEYS = ("ratio", "stamped", "selected_details", "detail_font", "font_size_bottom", "font_size_left",
+               "add_border", "padding_percent", "compress")   # settings the page may preview before saving
 VIEWER_MAX = 2600       # px, long side of the full-screen viewer image
 EXPORT_WORKERS = 4      # parallel full-size renders (~250 MB each at 20 MP)
 THUMB_CACHE_MAX = 8000  # files kept in the on-disk thumbnail cache (pruned to 3/4 at startup)
@@ -85,6 +87,7 @@ class MediaServer:
         self.thumbs = LRUBytes(1500)
         self.views = LRUBytes(16)
         self.previews = LRUBytes(16)
+        self.sheets = LRUBytes(8)     # separate, so a big batch can't push out the canvas preview
         server = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -186,12 +189,12 @@ class MediaServer:
             return
         types = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
                  ".js": "text/javascript; charset=utf-8", ".json": "application/json; charset=utf-8",
-                 ".svg": "image/svg+xml", ".png": "image/png", ".ttf": "font/ttf"}
+                 ".svg": "image/svg+xml", ".png": "image/png", ".ttf": "font/ttf", ".otf": "font/otf"}
         body = target.read_bytes()
         if target.name == "index.html":
             body = body.replace(b"__APERTURE_TOKEN__", self.token.encode())
         self._send(handler, body, content_type or types.get(target.suffix.lower(), "application/octet-stream"),
-                          cache=target.suffix.lower() == ".ttf")
+                          cache=target.suffix.lower() in core.FONT_EXTENSIONS)
 
     def handle(self, handler):
         url = urlparse(handler.path)
@@ -204,13 +207,18 @@ class MediaServer:
         if route.startswith("/locales/"):
             return self._static(handler, LOCALES_DIR, route[len("/locales/"):])
         if route.startswith("/fonts/"):
-            return self._static(handler, FONTS_DIR, route[len("/fonts/"):])
+            name = unquote(route[len("/fonts/"):])
+            if name not in core.DETAIL_FONTS:
+                handler.send_error(404)
+                return
+            return self._static(handler, core.font_path(name).parent, name)
 
         if query.get("t", [""])[0] != self.token:
             handler.send_error(403)
             return
         if route == "/preview":
-            body = self.previews.get(query.get("k", [""])[0])
+            key = query.get("k", [""])[0]
+            body = self.previews.get(key) or self.sheets.get(key)
             if body is None:
                 handler.send_error(404)
                 return
@@ -356,6 +364,9 @@ class Api:
             items.append(item)
         return items
 
+    def _fonts(self):
+        return [{"file": f, "name": font_display_name(f)} for f in core.DETAIL_FONTS]
+
     def _busy(self):
         return self._task is not None
 
@@ -367,11 +378,11 @@ class Api:
             self._task = kind
             self._cancel.clear()
 
-        def report(done, total, name="", fraction=None):
+        def report(done, total, name="", fraction=None, **extra):
             if fraction is None:
                 fraction = done / total if total else 0
             self._emit("task", {"kind": kind, "phase": "progress", "done": done, "total": total,
-                                "name": name, "fraction": max(0.0, min(1.0, fraction))})
+                                "name": name, "fraction": max(0.0, min(1.0, fraction)), **extra})
 
         def runner():
             result, error = None, None
@@ -397,7 +408,7 @@ class Api:
             "version": APP_VERSION,
             "settings": settings,
             "paths": self._paths(),
-            "fonts": [{"file": f, "name": font_display_name(f)} for f in core.DETAIL_FONTS],
+            "fonts": self._fonts(),
             "ratios": list(core.RATIO_VALUES),
             "detail_keys": core.DETAIL_KEYS,
             "token": self._server.token,
@@ -439,6 +450,26 @@ class Api:
                 self._settings["root_dir"] = str(folder)
                 self._save()
         return {"ok": ok, "paths": self._paths()}
+
+    def import_fonts(self, filter_label="Fonts"):
+        """Pick TTF/OTF files and add them to the stamp fonts. Returns None when cancelled."""
+        if self._window is None:
+            return None
+        pattern = ";".join(f"*{ext}" for ext in core.FONT_EXTENSIONS)
+        files = self._window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=True,
+                                                file_types=(f"{filter_label} ({pattern})",))
+        if not files:
+            return None
+        imported, failures = [], []
+        for file in files:
+            try:
+                name = core.import_font(file)
+                if name not in imported:
+                    imported.append(name)
+            except (OSError, ValueError) as e:
+                core.debug(f"font import failed for {file}: {e}")
+                failures.append(Path(file).name)
+        return {"fonts": self._fonts(), "imported": imported, "failures": failures}
 
     def set_appearance(self, dark, caption_hex=None):
         set_title_bar_colors(self._hwnd, bool(dark), caption_hex)
@@ -541,11 +572,15 @@ class Api:
         return {"ok": ok, "removed": removed, "failures": failures}
 
     # --- rendering --------------------------------------------------------
-    def _render_settings(self, title):
+    def _render_settings(self, title, overrides=None):
+        """Render settings from the saved ones, with values the page hasn't saved yet on top."""
         with self._settings_lock:
-            return core.build_render_settings(self._settings, title=title)
+            settings = self._settings
+            if isinstance(overrides, dict):
+                settings = core.normalize_settings({**settings, **{k: overrides[k] for k in RENDER_KEYS if k in overrides}})
+            return core.build_render_settings(settings, title=title)
 
-    def render_preview(self, kind, paths, title=""):
+    def render_preview(self, kind, paths, title="", overrides=None):
         """Render a live preview. Requests superseded while waiting return {"stale": True}.
 
         pywebview runs each call on its own thread, so holding an arrow key would otherwise
@@ -557,7 +592,13 @@ class Api:
         with self._preview_lock:
             if gen != self._preview_gen:
                 return {"stale": True}
-            return self._render_preview(kind, paths, title)
+            return self._render_preview(kind, paths, title, overrides)
+
+    def render_sample(self, path, title="", overrides=None):
+        """Preview for the Settings page; unlike render_preview it never supersedes other requests."""
+        with self._preview_lock:
+            result = self._render_preview("frame", [path], title, overrides)
+        return None if not result or "error" in result else result
 
     def prefetch_previews(self, paths):
         """Decode photos the user is likely to look at next into the preview source cache."""
@@ -579,22 +620,36 @@ class Api:
             except Exception as e:
                 core.debug(f"prefetch failed for {path}: {e}")
 
-    def _render_preview(self, kind, paths, title):
+    def _render_preview(self, kind, paths, title, overrides=None):
         paths = [Path(p) for p in paths or [] if Path(p).is_file()]
         if not paths or (kind == "stitch" and len(paths) < 2):
             return None
-        settings = self._render_settings(title)
+        settings = self._render_settings(title, overrides)
+        layout = {}
         try:
             if kind == "stitch":
                 image, out_path = core.render_stitch(paths, settings, max_size=PREVIEW_MAX // 2 + 200)
             else:
-                image, out_path = core.render_ratio_image(paths[0], settings, max_size=PREVIEW_MAX)
+                image, out_path = core.render_ratio_image(paths[0], settings, max_size=PREVIEW_MAX, layout=layout)
         except Exception as e:
             return {"error": str(e)}
         key = uuid.uuid4().hex
         self._server.previews.put(key, core.encode_jpeg(image, quality=88))
         return {"url": self._server.preview_url(key), "width": image.width, "height": image.height,
-                "name": out_path.name}
+                "name": out_path.name, "layout": layout}
+
+    def _sheet_url(self, image):
+        """A small copy of a finished export for the print animation (decoration: never fails the export)."""
+        try:
+            scale = min(1, SHEET_MAX / max(image.size))
+            size = (max(1, round(image.width * scale)), max(1, round(image.height * scale)))
+            key = uuid.uuid4().hex
+            small = image.resize(size, core.Image.Resampling.BILINEAR, reducing_gap=1.5)
+            self._server.sheets.put(key, core.encode_jpeg(small, quality=82))
+            return self._server.preview_url(key)
+        except Exception as e:
+            core.debug(f"print sheet failed: {e}")
+            return None
 
     def export(self, kind, paths, title=""):
         if core.APP_ROOT_DIR is None:
@@ -634,8 +689,9 @@ class Api:
         def export_one(file):
             image, out_path = core.render_ratio_image(file, settings)
             core.save_jpeg_with_metadata(image, out_path, file)
-            return str(out_path)
+            return str(out_path), self._sheet_url(image) if show_sheets else None
 
+        show_sheets = self._settings["print_effects"]
         total = len(files)
         workers = max(1, min(EXPORT_WORKERS, (os.cpu_count() or 2) // 2, total))
         results = [None] * total
@@ -656,13 +712,14 @@ class Api:
                 finished, _ = futures_wait(pending, return_when=FIRST_COMPLETED)
                 for future in finished:
                     index, file = pending.pop(future)
+                    sheet = None
                     try:
-                        results[index] = future.result()
+                        results[index], sheet = future.result()
                     except Exception as e:
                         traceback.print_exc()
                         failures.append(f"{file.name}: {e}")
                     done += 1
-                    report(done, total, file.name)
+                    report(done, total, file.name, sheet=sheet)
                     submit_next()
         report(total, total)
         return [r for r in results if r]
@@ -723,8 +780,21 @@ class Api:
             return {"error": "nothing_new"}
 
         def work(report):
+            previous = None
+
             def progress(index, total, copied, total_bytes, name):
-                report(index, total, name, fraction=copied / total_bytes if total_bytes else 1)
+                # Called as each file starts, so the one before it has just been copied.
+                nonlocal previous
+                extra = {}
+                if previous and Path(previous).suffix.lower() in core.JPEG_EXTENSIONS:
+                    copy = core.WORK_DIR / previous
+                    try:
+                        stat = copy.stat()
+                        extra["photo"] = self._server.thumb_url(copy, stat.st_mtime, stat.st_size)
+                    except OSError:
+                        pass
+                previous = name
+                report(index, total, name, fraction=copied / total_bytes if total_bytes else 1, **extra)
             result = core.execute_transfer(plan, progress=progress, should_cancel=self._cancel.is_set)
             result.update(first=plan["first"], last=plan["last"], bytes=plan["total_bytes"])
             return result

@@ -251,7 +251,10 @@ svg.icon { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-w
 .stage.paper .frame { background: #fff; }
 :root[data-theme="light"] .stage.paper .frame { box-shadow: 0 0 0 1px rgba(0, 0, 0, .07); }
 .frame img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; transition: opacity var(--t2) var(--ease-out); }
+.frame img.live { transition: none; }
 .frame img.out { opacity: 0; }
+/* The old photo leaves once the new one mostly covers it; fading both together would dip to the dark canvas. */
+.frame img.preview.leaving { transition-delay: 100ms; }
 .frame img.original { opacity: 0; }
 /* Swap only once the original has arrived (it loads lazily), so Compare never flashes an empty frame. */
 .stage.comparing .frame:has(img.original.ready) img.preview { opacity: 0; }
@@ -324,6 +327,9 @@ svg.icon { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-w
 .row.danger-row .label { color: var(--bad); }
 .slider-line { display: flex; justify-content: space-between; align-items: center; }
 .slider-line .num { color: var(--text-2); font-variant-numeric: tabular-nums; font-size: 12px; }
+.slider-note { color: var(--text-3); font-size: 11.5px; }
+.slider-note:empty { display: none; }
+.row.stack.dim .slider, .row.stack.dim .slider-line { opacity: .5; }
 .notice { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border-radius: var(--r-m); background: var(--accent-soft); font-size: 12.5px; line-height: 1.45; margin-bottom: 16px; }
 .notice svg.icon { color: var(--accent-text); width: 16px; height: 16px; margin-top: 1px; }
 .insp-empty { padding: 56px 18px; text-align: center; color: var(--text-3); display: flex; flex-direction: column; align-items: center; gap: 8px; font-size: 12.5px; line-height: 1.5; }
@@ -586,18 +592,20 @@ svg.icon { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-w
 .viewer .btn:hover { background: rgba(255, 255, 255, .18); }
 .viewer .btn.danger { color: #ff7a70; }
 .viewer-stage { flex: 1; position: relative; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); place-items: center; min-height: 0; padding: 0 72px; }
-.viewer-stage img { max-width: 100%; max-height: 100%; object-fit: contain; animation: viewer-img var(--t3) var(--ease-out); }
-.viewer-stage > .spinner { position: absolute; left: 50%; top: 50%; margin: -12px 0 0 -12px; display: none; }
-.viewer-stage.loading > .spinner { display: block; }
-.viewer-stage.loading img { opacity: 0; }
-.viewer-broken { display: grid; justify-items: center; gap: 10px; color: rgba(255, 255, 255, .5); font-size: 14px; }
+.viewer-stage img { max-width: 100%; max-height: 100%; object-fit: contain; animation: fade-in 320ms ease-in-out; }
+.viewer-photo { position: absolute; inset: 0 72px; }
+.viewer-photo > * { position: absolute; inset: 0; width: 100%; height: 100%; }
+.viewer-stage .viewer-photo img { object-fit: scale-down; animation: none; }
+.viewer-stage .viewer-photo img.fill { object-fit: contain; }
+.viewer-stage > .spinner { position: absolute; left: 50%; top: 50%; margin: -12px 0 0 -12px; opacity: 0; transition: opacity var(--t2); }
+.viewer-stage.loading > .spinner { opacity: 1; transition-delay: 250ms; }
+.viewer-broken { display: grid; place-content: center; justify-items: center; gap: 10px; color: rgba(255, 255, 255, .5); font-size: 14px; }
 .viewer-broken svg.icon { width: 32px; height: 32px; }
 .viewer-nav { position: absolute; top: 50%; translate: 0 -50%; width: 42px !important; height: 42px; border-radius: 50% !important; }
 .viewer-nav.prev { left: 16px; }
 .viewer-nav.next { right: 16px; }
 .viewer-info { display: flex; justify-content: center; gap: 6px; padding: 14px 16px 20px; flex-wrap: wrap; min-height: 58px; }
 .viewer-info .vchip { padding: 4px 10px; border-radius: 8px; background: rgba(255, 255, 255, .09); font-size: 12px; color: rgba(255, 255, 255, .85); font-variant-numeric: tabular-nums; }
-@keyframes viewer-img { from { opacity: 0; transform: scale(.985); } }
 
 .drop-overlay {
   position: fixed; inset: 0; z-index: 90; display: grid; place-items: center; pointer-events: none; opacity: 0;
@@ -653,6 +661,34 @@ svg.icon { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-w
 .map-controls .btn { background: var(--panel); }
 .map-coords { position: absolute; left: 12px; bottom: 12px; z-index: 2; padding: 8px 12px; border-radius: var(--r); font-size: 12px; background: var(--panel); font-variant-numeric: tabular-nums; }
 .map-attrib { position: absolute; right: 64px; bottom: 6px; font-size: 10px; color: rgba(0, 0, 0, .55); z-index: 1; }
+
+/* ---------------------------------------------------------------- print effects (print.js) */
+.stage.printing .frame { visibility: hidden; }
+.printer-bay { position: absolute; left: 0; right: 0; bottom: 0; overflow: hidden; pointer-events: none; z-index: 2; }
+.printer-head { position: absolute; height: 22px; border-radius: 8px; background: var(--raised-3); pointer-events: none; z-index: 3; }
+.printer-head .led { position: absolute; right: 10px; top: 6px; width: 5px; height: 5px; border-radius: 50%; background: var(--accent); animation: led .7s ease-in-out infinite alternate; }
+.printer-head .slot { position: absolute; left: 20px; right: 20px; bottom: 3px; height: 4px; border-radius: 2px; background: #0a0a0b; overflow: hidden; }
+.printer-head .carriage { position: absolute; inset: 0 auto 0 0; width: 18%; border-radius: 2px; background: var(--accent); opacity: 0; }
+.printer-head.busy .carriage { opacity: 1; animation: carriage .26s ease-in-out infinite alternate; }
+.print { position: absolute; background: #fff; box-shadow: 0 0 0 1px rgba(0, 0, 0, .08), 0 6px 18px rgba(0, 0, 0, .22); will-change: transform; }
+.print img { width: 100%; height: 100%; object-fit: contain; display: block; }
+.print.flying { position: fixed; z-index: 50; pointer-events: none; }
+@keyframes led { from { opacity: .25; } }
+@keyframes carriage { to { transform: translateX(456%); } }
+
+.frame img.develop { animation: develop 1.6s ease-out both; }
+.tile.develop { background: #fff; }
+.tile.develop img.loaded { animation: develop 1.6s ease-out both; }
+@keyframes develop { from { opacity: 0; filter: saturate(0) brightness(1.3); } 45% { opacity: .55; filter: saturate(.15) brightness(1.15); } to { opacity: 1; filter: none; } }
+
+.import-live { display: flex; flex-direction: column; gap: 8px; }
+.scan-bed { position: relative; height: 0; border-radius: var(--r-m); background: #0a0a0b; overflow: hidden; transition: height var(--t3) var(--ease-out); }
+.scan-bed.on { height: 210px; margin-bottom: 6px; }
+.scan-photo img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.scan-light { position: absolute; top: 0; bottom: 0; width: 3px; margin-left: -2px; background: #fff; box-shadow: 0 0 22px 8px var(--accent); opacity: 0; }
+
+.row.sample { height: 270px; justify-content: center; background: var(--raised-2); }
+.row.sample img { max-width: 100%; max-height: 238px; display: block; box-shadow: 0 0 0 1px rgba(0, 0, 0, .07); }
 
 /* ---------------------------------------------------------------- keyframes, view transitions, reduced motion */
 @keyframes spin { to { transform: rotate(360deg); } }

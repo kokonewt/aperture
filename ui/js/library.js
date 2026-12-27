@@ -269,6 +269,7 @@ function updateTile(tile, item, view, curPath = (currentItem(view) || {}).path) 
   const selected = sel.has(item.path);
   tile.classList.toggle('selected', selected);
   tile.classList.toggle('current', selected && sel.size > 1 && curPath === item.path);
+  if (view === 'exports' && S.fresh.delete(item.path)) develop(tile, 2200);   // printed since Exports was last open
   // Badges don't depend on the selection: rebuild them only when what they show changes.
   const sig = `${(item.exported || []).join(',')}|${S.settings.ratio}|${view === 'captures' ? item.has_raw : ''}|${S.settings.app_language}`;
   if (tile._badgeSig === sig) return;

@@ -112,6 +112,8 @@ async function runExport() {
   if (res.recent_titles) S.settings.recent_titles = res.recent_titles;
   S.task = { kind: 'export', sub: kind, done: 0, total: kind === 'stitch' ? 1 : paths.length, fraction: 0, name: '' };
   renderToolbar();
+  const st = S.ui.stage;
+  startPrint(S.task.total, st && st.img && st.key === previewKey(kind, kind === 'stitch' ? paths : [(currentItem() || {}).path]) ? st.img.src : null);
 }
 
 // ---------------------------------------------------------------------------
@@ -152,11 +154,12 @@ function renderCanvas() {
 }
 
 /** The /view URL at the size the canvas shows it (bucketed so the server cache stays useful). */
-function stageViewUrl(url) {
+function stageViewUrl(url) { return `${url}&s=${stageViewPx()}`; }
+
+function stageViewPx() {
   const r = $('#canvas').getBoundingClientRect();
   const need = Math.max(r.width, r.height) * (window.devicePixelRatio || 1);
-  const px = [1200, 1600, 2000].find(b => b >= need) || 2600;
-  return `${url}&s=${px}`;
+  return [1200, 1600, 2000].find(b => b >= need) || 2600;
 }
 
 function mountPage(el) {
@@ -180,7 +183,7 @@ function showGuide(card) {
 }
 
 // --- the stage keeps its frame between photos so size/ratio changes morph instead of jumping ---
-const stageObserver = new ResizeObserver(() => fitStage(true));
+const stageObserver = new ResizeObserver(() => { cancelPrint(); fitStage(true); });
 
 function ensureStage() {
   const canvas = $('#canvas');
@@ -201,6 +204,7 @@ function ensureStage() {
 }
 
 function unmountStage() {
+  cancelPrint();
   if (S.ui.stage) stageObserver.unobserve(S.ui.stage.root);
   S.ui.stage = null;
 }
@@ -226,6 +230,7 @@ function stageLoading(on) {
 function stageMessage(iconName, title, body) {
   const st = S.ui.stage;
   if (!st) return;
+  cancelPrint();
   st.key = null;
   st.seq++;
   stageLoading(false);
@@ -238,6 +243,7 @@ function stageMessage(iconName, title, body) {
 function showInStage(url, { width = 0, height = 0, original = null, name = '' } = {}) {
   const st = S.ui.stage;
   if (!st) return;
+  cancelPrint();
   const seq = ++st.seq;
   const pre = new Image();
   pre.decoding = 'async';
@@ -256,11 +262,13 @@ function showInStage(url, { width = 0, height = 0, original = null, name = '' } 
     img.className = 'preview' + (first ? '' : ' out');
     img.alt = '';
     st.frame.append(img);
+    if (first && S.ui.developFirst && st.root.classList.contains('paper')) develop(img);
+    S.ui.developFirst = false;
     const old = st.img;
     st.img = img;
-    if (!first) requestAnimationFrame(() => requestAnimationFrame(() => { img.classList.remove('out'); if (old) old.classList.add('out'); }));
+    if (!first) requestAnimationFrame(() => requestAnimationFrame(() => { img.classList.remove('out'); if (old) old.classList.add('leaving', 'out'); }));
     for (const el of st.frame.querySelectorAll('img.preview')) if (el !== img && el !== old) el.remove();
-    if (old) setTimeout(() => old.remove(), 260);
+    if (old) setTimeout(() => old.remove(), 360);
     // The original (for Compare) is fetched once the preview has settled, or on the first press,
     // so it never competes with the preview render.
     clearTimeout(st.origTimer);
@@ -344,18 +352,65 @@ function previewKey(kind, paths) {
     s.font_size_bottom, s.font_size_left, s.add_border, s.padding_percent, s.compress]);
 }
 
-async function updatePreview() {
-  const st = S.ui.stage;
-  if (!st || !isWorkView() || S.mode === 'info') return;
+/** The settings that shape a render, sent along so previews never wait for (or race) a save. */
+function renderValues() {
+  const { ratio, stamped, selected_details, detail_font, font_size_bottom, font_size_left, add_border, padding_percent, compress } = S.settings;
+  return { ratio, stamped, selected_details, detail_font, font_size_bottom, font_size_left, add_border, padding_percent, compress };
+}
+
+function previewTarget() {
   const kind = S.mode === 'stitch' ? 'stitch' : 'frame';
   const cur = currentItem();
   const paths = kind === 'stitch' ? [...S.stitchOrder] : (cur ? [cur.path] : []);
-  if (!paths.length || (kind === 'stitch' && paths.length < 2)) { stageLoading(false); return; }
+  return { kind, cur, paths, ok: paths.length >= (kind === 'stitch' ? 2 : 1) };
+}
+
+/** A slider is moving: show the value now, without saving it. The release (change event) saves. */
+function scrubSetting(patch) {
+  Object.assign(S.settings, patch);
+  if (S.view === 'settings') refreshSamples();
+  else if (S.ui.stage && isWorkView() && S.mode !== 'info') scrubStage();
+}
+
+const scrubStage = latest(async () => {
+  const st = S.ui.stage;
+  if (!st || !isWorkView() || S.mode === 'info') return;
+  const { kind, paths, ok } = previewTarget();
+  const key = previewKey(kind, paths);
+  if (!ok || key === st.key) return;
+  if (!st.img || st.frame.style.visibility === 'hidden') { schedulePreview(0); return; }
+  cancelPrint();
+  const seq = ++previewSeq;
+  const current = () => seq === previewSeq && S.ui.stage === st;
+  const res = await call('render_preview', kind, paths, S.title, renderValues());
+  if (!current() || !res || res.stale || res.error) return;
+  const img = new Image();
+  img.src = res.url;
+  try { await img.decode(); } catch (e) { return; }
+  if (!current()) return;
+  st.seq++;             // drops a cross-fade still on its way in
+  st.key = key;
+  img.className = 'preview live';
+  img.alt = '';
+  for (const el of st.frame.querySelectorAll('img.preview')) el.remove();
+  st.frame.prepend(img);
+  st.img = img;
+  // Rounding makes the shape wobble by a pixel between values; only follow real changes.
+  if (Math.abs(res.width / res.height / (st.w / st.h) - 1) > 0.005) { st.w = res.width; st.h = res.height; fitStage(true); }
+  setCaptionFile(res.name);
+  showTextFit(res.layout);
+});
+
+async function updatePreview() {
+  const st = S.ui.stage;
+  if (!st || !isWorkView() || S.mode === 'info') return;
+  const { kind, cur, paths, ok } = previewTarget();
+  if (!ok) { stageLoading(false); return; }
   const key = previewKey(kind, paths);
   if (key === st.key) { stageLoading(false); return; }
   const seq = ++previewSeq;
   stageLoading(true);
-  const res = await call('render_preview', kind, paths, S.title);
+  const res = await call('render_preview', kind, paths, S.title, renderValues());
   if (seq !== previewSeq || S.ui.stage !== st || (res && res.stale)) return;
   if (!res || res.error) {
     stageMessage('alert', t('preview_failed'), res && res.error ? res.error : '');
@@ -365,6 +420,7 @@ async function updatePreview() {
   st.key = key;
   showInStage(res.url, { width: res.width, height: res.height, name: res.name, original: kind === 'frame' && cur ? stageViewUrl(cur.view) : null });
   setCaptionFile(res.name);
+  showTextFit(res.layout);
 }
 
 // ---------------------------------------------------------------------------
@@ -484,48 +540,70 @@ function openViewer(view, path) {
   let idx = items.findIndex(i => i.path === path);
   if (idx < 0) return;
   const canDelete = view === 'captures' || view === 'exports';
-  const root = h('div', { class: 'viewer' });
-  const close = () => { leave(root); popOverlay(entry); };
-  const show = () => {
-    const item = items[idx];
-    const stage = h('div', { class: 'viewer-stage loading' }, h('div', { class: 'spinner light' }));
-    // Show the canvas-size image at once (usually cached), then swap in the full-size one once it is
-    // decoded off the main thread: inserting an undecoded 2600 px image stalls the frame that paints it.
-    // The decoded elements themselves go into the stage (a different <img> would decode again when painted).
-    let img = h('img', { alt: '' }), fullShown = false;
-    const swapIn = el => {
-      if (items[idx] !== item || !img.isConnected) return;
-      el.alt = '';
-      img.replaceWith(el);
-      img = el;
+  const bar = h('div', { class: 'viewer-bar' }), photo = h('div', { class: 'viewer-photo' }), chips = h('div', { class: 'viewer-info' });
+  const prev = h('button', { class: 'btn icon viewer-nav prev', onClick: () => go(-1) }, icon('chevronLeft'));
+  const next = h('button', { class: 'btn icon viewer-nav next', onClick: () => go(1) }, icon('chevronRight'));
+  const stage = h('div', { class: 'viewer-stage' }, photo, h('div', { class: 'spinner light' }), prev, next);
+  const root = h('div', { class: 'viewer' }, bar, stage, chips);
+  const close = () => { seq++; leave(root); popOverlay(entry); };
+  let seq = 0, lastShow = 0;
+
+  /** Put el on top. The photo before it stays underneath until el covers it, so the screen never blinks to black. */
+  const present = async (el, ms) => {
+    const old = [...photo.children];
+    photo.append(el);
+    if (ms && !reducedMotion.matches) {
+      const easing = 'ease-in-out';
+      el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: ms, easing });
+      for (const o of old) o.animate([{ opacity: getComputedStyle(o).opacity }, { opacity: 0 }], { duration: ms * 0.6, delay: ms * 0.4, easing, fill: 'both' });
+      await new Promise(r => setTimeout(r, ms));
+    }
+    for (const o of old) o.remove();
+  };
+  const load = async url => { const im = new Image(); im.alt = ''; im.src = url; await im.decode(); return im; };
+
+  const showPhoto = async (item, rapid) => {
+    const mine = ++seq, current = () => mine === seq && root.isConnected;
+    const fade = rapid ? 0 : photo.firstChild ? 240 : 320;   // no fades while an arrow key is held
+    stage.classList.add('loading');
+    // The canvas-size image comes first (usually cached), then the full-size one replaces it in place.
+    const px = stageViewPx();
+    let quick = null;
+    try { quick = await load(stageViewUrl(item.view)); } catch (e) { /* the full-size request below decides */ }
+    if (!current()) return;
+    if (quick) {
+      const reduced = Math.max(quick.naturalWidth, quick.naturalHeight) >= px;
+      quick.classList.toggle('fill', reduced);     // same size on screen as the full-size image
       stage.classList.remove('loading');
-    };
-    const broken = () => {
-      stage.classList.remove('loading');
-      if (items[idx] === item && img.isConnected) img.replaceWith(h('div', { class: 'viewer-broken' }, icon('alert'), h('div', null, t('cannot_read'))));
-    };
-    const quick = new Image();
-    quick.src = stageViewUrl(item.view);
-    quick.decode().then(() => { if (!fullShown) swapIn(quick); }, () => {});
-    const full = new Image();
-    full.src = item.view;
-    full.decode().then(() => {
-      fullShown = true;
-      swapIn(full);
+      await present(quick, fade);
+      if (!current()) return;
       for (const n of [items[idx + 1], items[idx - 1]]) if (n) new Image().src = stageViewUrl(n.view);   // next/previous open instantly
-    }, broken);
-    add(stage, [img,
-      idx > 0 ? h('button', { class: 'btn icon viewer-nav prev', onClick: () => go(-1) }, icon('chevronLeft')) : null,
-      idx < items.length - 1 ? h('button', { class: 'btn icon viewer-nav next', onClick: () => go(1) }, icon('chevronRight')) : null]);
-    const chips = h('div', { class: 'viewer-info' });
-    fill(root,
-      h('div', { class: 'viewer-bar' },
-        h('button', { class: 'btn', onClick: close }, icon('x'), t('close')),
-        h('div', { class: 'name' }, item.name, h('span', { class: 'sub' }, `${idx + 1} / ${items.length}`)),
-        h('button', { class: 'btn icon', title: t('open_default'), onClick: () => call('open_file', item.path) }, icon('external')),
-        h('button', { class: 'btn icon', title: t('show_in_folder'), onClick: () => call('reveal', item.path) }, icon('folder')),
-        canDelete ? h('button', { class: 'btn icon danger', title: t('move_to_bin'), onClick: removeCurrent }, icon('trash')) : null),
-      stage, chips);
+      if (!reduced) return;                        // already every pixel there is
+      await new Promise(r => setTimeout(r, 120));  // don't fetch full size for photos just passed over
+      if (!current()) return;
+    }
+    try {
+      const full = await load(item.view);
+      if (current()) await present(full, quick ? 0 : fade);
+    } catch (e) {
+      if (current() && !quick) await present(h('div', { class: 'viewer-broken' }, icon('alert'), h('div', null, t('cannot_read'))), fade);
+    }
+    if (current()) stage.classList.remove('loading');
+  };
+
+  const show = () => {
+    const item = items[idx], now = performance.now();
+    const rapid = now - lastShow < 180;
+    lastShow = now;
+    fill(bar,
+      h('button', { class: 'btn', onClick: close }, icon('x'), t('close')),
+      h('div', { class: 'name' }, item.name, h('span', { class: 'sub' }, `${idx + 1} / ${items.length}`)),
+      h('button', { class: 'btn icon', title: t('open_default'), onClick: () => call('open_file', item.path) }, icon('external')),
+      h('button', { class: 'btn icon', title: t('show_in_folder'), onClick: () => call('reveal', item.path) }, icon('folder')),
+      canDelete ? h('button', { class: 'btn icon danger', title: t('move_to_bin'), onClick: removeCurrent }, icon('trash')) : null);
+    prev.classList.toggle('hidden', idx === 0);
+    next.classList.toggle('hidden', idx === items.length - 1);
+    showPhoto(item, rapid);
     call('photo_details', item.path).then(d => {
       if (!d || items[idx] !== item) return;
       const parts = [d['Camera Model'], d['Focal Length'], d['F-stop'], d['Shutter Speed'], d.ISO && 'ISO ' + d.ISO,
