@@ -130,7 +130,7 @@ async function cleanRaws() {
 function renderSettings() {
   const s = S.settings;
   S.ui.samples = [];
-  const stampSample = printSample({ stamped: true, add_border: false, ratio: '1:1' });
+  const stampSample = printSample({ format: 'classic', stamped: true, add_border: false, ratio: '1:1' });
   const borderSample = printSample({ add_border: true });
   // Bottom size applies to 1:1 and side size to photos padded at the sides, so each slider gets a shape it changes.
   const scrubText = (patch, ratio) => { if (stampSample) stampSample.overrides.ratio = ratio; scrubSetting(patch); };
@@ -194,7 +194,8 @@ function renderSettings() {
 
     section(t('about'), h('div', { class: 'card' },
       h('div', { class: 'row' }, h('span', { class: 'label' }, 'Aperture'), h('span', { class: 'value' }, S.version)),
-      h('div', { class: 'row' }, h('span', { class: 'label' }, t('stamp_fonts')), h('span', { class: 'value' }, S.fonts.length)))));
+      h('div', { class: 'row' }, h('span', { class: 'label' }, t('stamp_fonts')), h('span', { class: 'value' }, S.fonts.length)),
+      h('div', { class: 'row' }, h('span', { class: 'label' }, t('place_names')), h('span', { class: 'value' }, 'GeoNames, CC BY 4.0')))));
 }
 
 // ---------------------------------------------------------------------------

@@ -352,6 +352,15 @@ svg.icon { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-w
 .ratio .rl { font-size: 11.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .ratio.on { background: var(--accent-soft); color: var(--accent-text); }
 
+.formats { grid-template-columns: repeat(4, 1fr); }
+.formats .ratio { padding: 10px 2px 8px; gap: 6px; }
+.formats svg.icon { width: 24px; height: 24px; stroke-width: 1.4; }
+.formats .rl { font-size: 11px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.backdrop-row { margin-top: 8px; }
+.backdrop-seg { width: 178px; }
+.design-seg { width: 200px; }
+.place-box.open, .design-box.open { margin-bottom: 22px; }
+
 /* chips */
 .chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .chip {
@@ -710,9 +719,9 @@ body.dragging-photo, body.dragging-photo * { cursor: grabbing !important; user-s
 .post-name:hover, .post-name:focus { background: var(--raised); }
 .post-side { flex: none; display: flex; }
 .post-side .btn { height: 28px; font-size: 12.5px; }
-.post-view { position: relative; overflow: hidden; cursor: grab; touch-action: pan-y; user-select: none; background: var(--raised); }
+.post-view { position: relative; overflow: hidden; cursor: grab; touch-action: pan-y; user-select: none; background: var(--post-bg); }
 .post-view:active { cursor: grabbing; }
-.post-track { display: flex; height: 100%; transition: transform 320ms cubic-bezier(.25, .1, .25, 1); }
+.post-track { display: flex; height: 100%; will-change: transform; transition: transform 320ms cubic-bezier(.25, .1, .25, 1); }
 .post-track.still { transition: none; }
 .post-slide { position: relative; flex: 0 0 100%; height: 100%; overflow: hidden; }
 .post-slide img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }

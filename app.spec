@@ -6,7 +6,7 @@ a = Analysis(
     pathex=[],
     binaries=[],
     # ui/ is the WebView front end; icon.ico is also the window icon at runtime.
-    datas=[('ui', 'ui'), ('locales', 'locales'), ('resources/fonts', 'resources/fonts'), ('icon.ico', '.')],
+    datas=[('ui', 'ui'), ('locales', 'locales'), ('resources/fonts', 'resources/fonts'), ('resources/places.tsv.gz', 'resources'), ('icon.ico', '.')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

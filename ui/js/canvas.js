@@ -353,14 +353,14 @@ const schedulePreview = (() => { let id; return (ms = 150) => { clearTimeout(id)
 
 function previewKey(kind, paths) {
   const s = S.settings;
-  return JSON.stringify([kind, paths, s.stamped ? S.title : '', s.ratio, s.stamped, s.selected_details, s.detail_font,
+  return JSON.stringify([kind, paths, s.stamped ? S.title : '', s.ratio, s.format, s.backdrop, s.postcard, s.stamped, s.selected_details, s.detail_font,
     s.font_size_bottom, s.font_size_left, s.add_border, s.padding_percent, s.compress]);
 }
 
 /** The settings that shape a render, sent along so previews never wait for (or race) a save. */
 function renderValues() {
-  const { ratio, stamped, selected_details, detail_font, font_size_bottom, font_size_left, add_border, padding_percent, compress } = S.settings;
-  return { ratio, stamped, selected_details, detail_font, font_size_bottom, font_size_left, add_border, padding_percent, compress };
+  const { ratio, format, backdrop, postcard, stamped, selected_details, detail_font, font_size_bottom, font_size_left, add_border, padding_percent, compress } = S.settings;
+  return { ratio, format, backdrop, postcard, stamped, selected_details, detail_font, font_size_bottom, font_size_left, add_border, padding_percent, compress };
 }
 
 function previewTarget() {

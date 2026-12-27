@@ -26,6 +26,26 @@ function ratioSection() {
   }), { aside });
 }
 
+/** How the photo is presented: a plain frame, or drawn as a postcard, film frame... on the chosen ratio. */
+function formatSection() {
+  const s = S.settings;
+  const backdrop = reveal(s.format !== 'classic', h('div', { class: 'card backdrop-row' }, h('div', { class: 'row' }, h('span', { class: 'label' }, t('backdrop')),
+    h('div', { class: 'backdrop-seg' }, segmented(['white', 'cream', 'black'].map(v => ({ value: v, label: t('backdrop_' + v) })), s.backdrop,
+      v => setSetting({ backdrop: v }, { rerender: false }), 'small')))));
+  const grid = h('div', { class: 'ratios formats' }, S.formats.map(f => {
+    const btn = h('button', { class: 'ratio' + (f === s.format ? ' on' : ''), title: t(`format_${f}_tip`), dataset: { format: f } }, icon('fmt_' + f), h('span', { class: 'rl' }, t('format_' + f)));
+    btn.addEventListener('click', () => {
+      if (f === S.settings.format) return;
+      grid.querySelectorAll('.ratio').forEach(b => b.classList.toggle('on', b === btn));
+      backdrop.classList.toggle('open', f !== 'classic');
+      if (S.ui.place) S.ui.place.design.classList.toggle('open', f === 'postcard');
+      setSetting({ format: f }, { rerender: false });
+    });
+    return btn;
+  }));
+  return section(t('format'), [grid, backdrop]);
+}
+
 function finishSection() {
   const s = S.settings;
   const slider = reveal(s.add_border, sliderRow(t('border_width'), s.padding_percent, 1, 10, 0.1, v => setSetting({ padding_percent: v }, { rerender: false }), { onScrub: v => scrubSetting({ padding_percent: v }) }));
@@ -44,20 +64,66 @@ function frameInspector() {
     { value: false, label: t('style_clean') }, { value: true, label: t('style_stamped') },
   ], !!s.stamped, v => { stampBox.classList.toggle('open', v); setSetting({ stamped: v }, { rerender: false }); }),
   { aside: s.stamped ? null : t('style_hint') });
-  return [ratioSection(), look, stampBox, finishSection()];
+  return [ratioSection(), formatSection(), look, stampBox, finishSection()];
 }
 
 /** Say when a text-size slider can't change this photo: the other one applies, or the text already fills the width. */
 function showTextFit(fit = S.ui.textFit) {
   S.ui.textFit = fit;
+  showPlace(fit);
   for (const [slot, row] of Object.entries(S.ui.textRows || {})) {
     const other = !!(fit && fit.slot && fit.slot !== slot);
     row.setNote(other ? t('text_size_unused') : fit && fit.slot && fit.shrunk ? t('text_size_max') : '', other);
   }
 }
 
+/** Postcard designs, and the photo's location when it is one of the printed details. */
+function placeSection() {
+  const s = S.settings;
+  const design = reveal(s.format === 'postcard', section(null, h('div', { class: 'card' }, h('div', { class: 'row' }, h('span', { class: 'label' }, t('postcard_design')),
+    h('div', { class: 'design-seg' }, segmented(S.postcards.map(v => ({ value: v, label: t('postcard_' + v), title: t(`postcard_${v}_tip`) })), s.postcard,
+      v => setSetting({ postcard: v }, { rerender: false }), 'small'))))));
+  const name = h('span', { class: 'sub' });
+  const pick = h('span', { class: 'map-link' });
+  const box = reveal(s.selected_details.Location, section(t('location'), h('div', { class: 'card' },
+    h('div', { class: 'row tappable', onClick: pinPhotos }, icon('pin'), h('span', { class: 'label' }, pick, name), icon('chevronRight', 'chev'))), { foot: t('location_hint') }));
+  box.classList.add('place-box');
+  design.classList.add('design-box');
+  S.ui.place = { box, design, name, pick };
+  showPlace(S.ui.textFit);
+  return [design, box];
+}
+
+/** Name the place found for the photo in the canvas (sent along with its preview). */
+function showPlace(fit) {
+  const ui = S.ui.place;
+  if (!ui || !fit || fit.position === undefined) return;
+  ui.name.textContent = fit.place || fit.position || t('no_location');
+  ui.pick.textContent = t(fit.position ? 'change_location' : 'add_location');
+}
+
+/** Pin the selected photos on the map without leaving the frame; saved into the files, like the Info tab does. */
+async function pinPhotos() {
+  const paths = selectedItems().map(i => i.path).filter(isJpeg);
+  if (!paths.length) { toast(t('info_jpeg_only'), { kind: 'info' }); return; }
+  const data = (await call('read_metadata', paths)) || {};
+  const first = data[(currentItem() || {}).path] || data[paths[0]] || {};
+  const lat = parseFloat(first.Latitude), lon = parseFloat(first.Longitude);
+  openMapSheet(Number.isFinite(lat) && Number.isFinite(lon) ? [lat, lon] : null, async picked => {
+    if (!picked) return;
+    const position = { Latitude: picked[0].toFixed(6), Longitude: picked[1].toFixed(6) };
+    const res = await call('write_metadata', paths.map(path => ({ path, original: data[path] || {}, values: { ...data[path], ...position } })));
+    if (!res) return;
+    if (res.errors.length) toast(`${res.errors[0].name}: ${res.errors[0].message}`, { kind: 'error' });
+    else if (res.files) toast(tn('location_saved', res.files));
+    S.info = S.details = null;                       // both hold the old position
+    if (S.ui.stage) { S.ui.stage.key = null; schedulePreview(0); }
+  });
+}
+
 function stampSection() {
   const s = S.settings;
+  const [design, place] = placeSection();
   S.ui.textRows = {
     bottom: sliderRow(t('bottom_text_size'), s.font_size_bottom, 1, 5, 0.1, v => setSetting({ font_size_bottom: v }, { rerender: false }), { onScrub: v => scrubSetting({ font_size_bottom: v }) }),
     side: sliderRow(t('side_text_size'), s.font_size_left, 1, 5, 0.1, v => setSetting({ font_size_left: v }, { rerender: false }), { onScrub: v => scrubSetting({ font_size_left: v }) }),
@@ -72,13 +138,15 @@ function stampSection() {
     chip.addEventListener('click', () => {
       const on = !S.settings.selected_details[k];
       chip.classList.toggle('on', on);
+      if (k === 'Location') place.classList.toggle('open', on);
       setSetting({ selected_details: { [k]: on } }, { rerender: false });
     });
     return chip;
   }));
-  return h('div', null,
+  return h('div', null, design,
     section(t('stamp'), [h('div', { class: 'field' }, icon('type'), input, recentBtn)], { foot: t('title_hint') }),
     section(t('details'), chips),
+    place,
     section(t('stamp_text'), [
       h('div', { class: 'card' }, navRow(t('font'), fontName(s.detail_font), e => showFontMenu(e.currentTarget), { valueStyle: { fontFamily: fontFamily(s.detail_font) } })),
       h('div', { style: { marginTop: '8px' } }, disclosure('textsize', t('text_size'), h('div', { class: 'card' },

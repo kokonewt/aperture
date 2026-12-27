@@ -5,6 +5,7 @@
 
 const POST_RATIOS = [3 / 4, 1.91];   // tallest and widest shapes Instagram shows
 const POST_CHROME = 100;             // header + action row (px)
+const POST_GIVE = 36;                // how far the first and last photo can be pulled past the end (px)
 const photoRatios = new Map();       // thumb url -> width / height
 
 const postObserver = new ResizeObserver(() => layoutPost());
@@ -95,7 +96,7 @@ function makeSlide(item) {
   return slide;
 }
 
-/** The sharp image goes over the thumbnail once decoded. */
+/** The sharp image takes the thumbnail's place once decoded. */
 function loadSlide(slide) {
   if (!slide || slide.loaded) return;
   slide.loaded = true;
@@ -103,7 +104,7 @@ function loadSlide(slide) {
   img.alt = '';
   img.draggable = false;
   img.src = stageViewUrl(slide.item.view);
-  img.decode().then(() => slide.el.append(img), () => {});
+  img.decode().then(() => slide.el.replaceChildren(img), () => {});   // alone: a thumbnail underneath shows at the edges while moving
 }
 
 function placePost(post, index, animate) {
@@ -146,21 +147,27 @@ function bindSwipe(post) {
     let trail = [{ x: x0, t: down.timeStamp }];     // the last moments of the drag, for its speed at release
     // Grab the photo where it is, even halfway through a push.
     const grabbed = new DOMMatrix(getComputedStyle(track).transform).m41 + post.index * width;
-    let dx = 0, moving = false;
+    let dx = 0, moving = false, frame = 0;
+    const follow = () => {
+      frame = 0;
+      let shift = grabbed + dx;
+      // Nothing further this way: the photo gives a little and holds.
+      if ((post.index === 0 && shift > 0) || (post.index === post.items.length - 1 && shift < 0)) shift = Math.sign(shift) * POST_GIVE * (1 - Math.exp(-Math.abs(shift) / 120));
+      track.classList.add('still');
+      track.style.transform = `translateX(${Math.round(-post.index * width + shift)}px)`;
+    };
     const move = e => {
       dx = e.clientX - x0;
       trail = [...trail.filter(p => e.timeStamp - p.t < 100), { x: e.clientX, t: e.timeStamp }];
       if (!moving && Math.abs(dx) < 4) return;
       moving = true;
-      let shift = grabbed + dx;
-      if ((post.index === 0 && shift > 0) || (post.index === post.items.length - 1 && shift < 0)) shift /= 3;   // nothing further
-      track.classList.add('still');
-      track.style.transform = `translateX(${-post.index * width + shift}px)`;
+      if (!frame) frame = requestAnimationFrame(follow);      // a fast mouse reports several moves per frame
     };
     const end = e => {
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', end);
       window.removeEventListener('pointercancel', end);
+      cancelAnimationFrame(frame);
       if (!moving) return;
       track.classList.remove('still');
       const recent = trail.filter(p => e.timeStamp - p.t < 100);

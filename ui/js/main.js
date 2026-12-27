@@ -3,9 +3,9 @@
 
 async function boot() {
   const b = await api().bootstrap();
-  S.settings = b.settings; S.paths = b.paths; S.fonts = b.fonts; S.ratios = b.ratios;
+  S.settings = b.settings; S.paths = b.paths; S.fonts = b.fonts; S.ratios = b.ratios; S.formats = b.formats;
   S.lineup = b.settings.lineup || [];
-  S.detailKeys = b.detail_keys; S.version = b.version;
+  S.detailKeys = b.detail_keys; S.postcards = b.postcards; S.version = b.version;
   if (b.busy) S.task = { kind: b.busy, fraction: 0, done: 0, total: 0, name: '' };
   if (b.dropped && b.dropped.length) S.view = 'dropped';
   await loadLocale(S.settings.app_language);

@@ -12,6 +12,8 @@ Layout, from left to right: **rail** (views) | **library panel** (photo list, re
 | File | Role |
 |------|------|
 | [core.py](../core.py) | All non-UI logic: folders, EXIF read/write, border/stamp/stitch rendering, settings, SD transfer, RAW matching, Recycle Bin. No UI imports, safe to import from tests and scripts. |
+| [formats.py](../formats.py) | Print formats (postcard, instant, film, slide, postage, gallery, album): pure Pillow drawing, called by `core.render_ratio_image`. To add one, write `measure` and `paint`, register it in `FORMATS`, and add a `fmt_<name>` icon and `format_<name>` strings. Postcard (designs in `POSTCARDS`), instant and postage (`LOCATED`) also print where the photo was taken. |
+| [places.py](../places.py) | Offline nearest-town lookup for photo coordinates, so locations never leave the computer. Reads `resources/places.tsv.gz` (GeoNames, CC BY 4.0; rebuilt with [tools/build_places.py](../tools/build_places.py)). |
 | [app.py](../app.py) | pywebview entry point: local media HTTP server, the `Api` class exposed to JS, background tasks, folder/SD watchers, window events. |
 | [ui/index.html](../ui/index.html) | App shell: rail, panel, toolbar, canvas, inspector, overlay and toast roots. Loads the scripts below in order. |
 | [ui/js/base.js](../ui/js/base.js) | Shared state `S`, the `h()`/`add()`/`fill()` DOM helpers, i18n (`t`, `tn`), constants, `call()` to Python, motion helpers (`navigate()` view transitions, `leave()`). |
@@ -45,7 +47,7 @@ Settings live in `%USERPROFILE%/AppData/Local/Aperture/settings.json` (`core.loa
 - Use `core.resource_path()` for bundled files so paths work both in dev and in the PyInstaller bundle (`sys._MEIPASS`).
 - Open photos with `core.open_image_upright()` so EXIF orientation is applied.
 - Save JPEGs with `core.save_jpeg_with_metadata()` so EXIF carries over to output files.
-- Output names are fixed: `{stem}{_45|_1191|_169|_11}[_Stamped][_cmp]{ext}` and `DSC_{num}_Stacked[_cmp].jpg`. The Edited view's "exported" badges depend on them.
+- Output names are fixed: `{stem}{_45|_1191|_169|_11}[_Postcard|_Instant|...][_Stamped][_cmp]{ext}` and `DSC_{num}_Stacked[_cmp].jpg`. The Edited view's "exported" badges depend on them.
 - SD import copies each NEF before its JPG and writes to `<name>.part` first, so an interrupted import never leaves a JPG whose NEF is missing.
 - Deleting goes to the Recycle Bin (`core.send_to_recycle_bin`); deleting permanently needs a second confirmation in the UI.
 - Metadata editing only supports JPG/JPEG.

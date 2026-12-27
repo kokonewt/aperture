@@ -34,7 +34,7 @@ LOCALES_DIR = Path(core.resource_path("locales"))
 
 PREVIEW_MAX = 1100      # px, long side of live previews
 SHEET_MAX = 900         # px, long side of the finished exports shown by the print animation
-RENDER_KEYS = ("ratio", "stamped", "selected_details", "detail_font", "font_size_bottom", "font_size_left",
+RENDER_KEYS = ("ratio", "format", "backdrop", "postcard", "stamped", "selected_details", "detail_font", "font_size_bottom", "font_size_left",
                "add_border", "padding_percent", "compress")   # settings the page may preview before saving
 VIEWER_MAX = 2600       # px, long side of the full-screen viewer image
 EXPORT_WORKERS = 4      # parallel full-size renders (~250 MB each at 20 MP)
@@ -410,6 +410,8 @@ class Api:
             "paths": self._paths(),
             "fonts": self._fonts(),
             "ratios": list(core.RATIO_VALUES),
+            "formats": list(core.FORMAT_SUFFIXES),
+            "postcards": list(core.formats.POSTCARDS),
             "detail_keys": core.DETAIL_KEYS,
             "token": self._server.token,
             "busy": self._task,

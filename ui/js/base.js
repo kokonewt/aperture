@@ -18,7 +18,7 @@ function h(tag, props, ...children) {
   const el = document.createElement(tag);
   if (props) {
     for (const [k, v] of Object.entries(props)) {
-      if (v == null || v === false) continue;
+      if (v == null || (v === false && k !== 'draggable')) continue;   // images are draggable unless told otherwise
       if (k === 'class') el.className = v;
       else if (k === 'style' && typeof v === 'object') Object.assign(el.style, v);
       else if (k === 'dataset') Object.assign(el.dataset, v);
@@ -94,12 +94,12 @@ const INFO_SECTIONS = [
 const INFO_FIELDS = INFO_SECTIONS.flatMap(s => s.fields.map(f => f[0]));
 const DETAIL_LABELS = {
   'ISO': 'detail_iso', 'Shutter Speed': 'detail_shutter', 'F-stop': 'detail_aperture', 'Focal Length': 'detail_focal',
-  'Date': 'detail_date', 'Time': 'detail_time', 'Camera Model': 'detail_camera', 'Show Divider': 'detail_divider',
+  'Date': 'detail_date', 'Time': 'detail_time', 'Camera Model': 'detail_camera', 'Location': 'detail_location', 'Show Divider': 'detail_divider',
 };
 const isJpeg = path => /\.jpe?g$/i.test(path);
 
 const S = {
-  settings: {}, paths: {}, fonts: [], ratios: [], detailKeys: [], version: '',
+  settings: {}, paths: {}, fonts: [], ratios: [], formats: [], detailKeys: [], version: '',
   view: 'edited', mode: 'frame', filter: 'all', exportFilter: 'all', lineup: [],
   lists: {}, meta: {}, counts: {}, sel: {}, anchor: {}, focus: {},
   title: '', stitchOrder: [], task: null, sd: null, raws: null, info: null, details: null,

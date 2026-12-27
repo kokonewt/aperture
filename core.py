@@ -19,6 +19,9 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+import formats
+import places
+
 try:
     import piexif
 except ImportError:
@@ -66,6 +69,9 @@ RATIO_SUFFIXES = {
     "16:9": "_169",
     "1:1": "_11",
 }
+
+# How the photo is presented; every one but "classic" is drawn by formats.py.
+FORMAT_SUFFIXES = {"classic": "", **{name: spec[3] for name, spec in formats.FORMATS.items()}}
 
 FONT_EXTENSIONS = (".ttf", ".otf")
 DETAIL_FONTS = []
@@ -949,6 +955,96 @@ def _fit_image(img, scaled_w, scaled_h):
     return img.resize((scaled_w, scaled_h), Image.Resampling.LANCZOS)
 
 
+def places_file():
+    return resource_path("resources/places.tsv.gz")
+
+
+@functools.lru_cache(maxsize=256)
+def _font_covers(font_file, text):
+    """Whether a font has every character of the text (a missing one draws the same box as an unassigned code)."""
+    font = load_detail_font(font_file, 24)
+    box = bytes(font.getmask("\U0010fffe"))
+    return all(ch.isascii() or bytes(font.getmask(ch)) != box for ch in text)
+
+
+def photo_place(details, font_files=()):
+    """(place, lat, lon) of a photo from its details. place is None far from any town; all None without GPS.
+
+    The accents in a name are dropped when one of the fonts can't print them.
+    """
+    try:
+        lat, lon = float(details["Latitude"]), float(details["Longitude"])
+    except (KeyError, ValueError):
+        return None, None, None
+    if not (abs(lat) <= 90 and abs(lon) <= 180) or (lat == 0 and lon == 0):   # 0, 0: a camera without a fix
+        return None, None, None
+    try:
+        place = places.find(places_file(), lat, lon)
+    except Exception as e:
+        debug(f"place lookup failed: {e}")
+        place = None
+    if place and not all(_font_covers(f, place.name + place.name.upper()) for f in font_files):
+        place = place._replace(name=place.ascii)
+    return place, lat, lon
+
+
+def _locate(details, fonts, layout=None):
+    """(place, lat, lon, label) for a stamp; the label is the place's name, or coordinates far from any town.
+
+    layout, if given, is told what was found so the page can show it.
+    """
+    place, lat, lon = photo_place(details, fonts)
+    position = "" if lat is None else places.coordinates(lat, lon)
+    name = ", ".join(dict.fromkeys((place.name, place.area))) if place else ""
+    if layout is not None:
+        layout.update(place=name, position=position)
+    return place, lat, lon, name or position
+
+
+def _render_format(file, img, size, settings, layout=None):
+    """Lay the photo out as a postcard, instant print... Returns (image, printed text)."""
+    text = formats.Text()
+    if settings["include_details"]:
+        selected, details = settings["selected_details"], get_photo_details(file)
+        known = {key: value for key, value in details.items() if value and value != "N/A"}
+        date, extra = (), {}
+        name = settings["format"]
+        lettering = (formats.BLOCK, formats.SCRIPT, formats.MARK) if name in formats.LOCATED else ()
+        place, lat, lon, spot = _locate(details, (settings["detail_font"], *lettering), layout)
+        if name in formats.LOCATED:
+            if selected["Location"] and lat is not None:
+                if place:
+                    extra.update(town=place.name, area=place.area, country=place.country)
+                if name == "postage" and place and selected["ISO"]:
+                    extra["value"] = known.pop("ISO", "")
+                if name == "postcard" and settings["postcard"] == "map":
+                    near = places.dots(places_file(), lat, lon, 6)
+                    extra["dots"] = near if len(near) > 150 else places.dots(places_file(), lat, lon, 14)
+                    altitude = f"  {round(float(known['Altitude']))} m" if "Altitude" in known else ""
+                    extra["position"] = places.coordinates(lat, lon) + altitude
+            extra["design"] = settings["postcard"]
+            extra["covered"] = [f for f in (formats.BLOCK, formats.SCRIPT) if _font_covers(f, settings["custom_title"])]
+        if name == "postcard" or extra.get("town"):
+            match = re.match(r"(\d{4})\D(\d{1,2})\D(\d{1,2})", known.get("Date", ""))
+            if match and 1 <= int(match[2]) <= 12:
+                date = tuple(int(v) for v in match.groups())
+        parts = [f"ISO {known[key]}" if key == "ISO" else known[key]
+                 for key in ("ISO", "Shutter Speed", "F-stop", "Focal Length", "Date", "Time", "Camera Model")
+                 if selected[key] and key in known]
+        if date and selected["Date"] and not (name == "postcard" and formats.postcard_design(formats.Text(settings["custom_title"], **extra)) != "caption"):
+            parts.remove(known["Date"])                # already in the postmark or the handwriting
+        if selected["Location"] and spot and not extra.get("town") and not extra.get("position"):
+            parts.append(spot)                         # these have no design of their own for it
+        number = re.findall(r"\d+", Path(file).stem)
+        text = formats.Text(settings["custom_title"], parts, "  |  " if selected["Show Divider"] else "   ",
+                            date, number[-1] if number else "", **extra)
+    image, shrunk = formats.compose(img, size, settings["format"], settings["backdrop"], text,
+                                    settings["font_size_bottom"], lambda px, font=None: load_detail_font(font or settings["detail_font"], px))
+    if layout is not None and text:
+        layout.update(slot="bottom", shrunk=shrunk)
+    return image, text.title or text.details
+
+
 def render_ratio_image(file, settings, max_size=None, layout=None):
     """Pad one photo to the selected ratio, optionally stamped, bordered and compressed.
 
@@ -975,7 +1071,9 @@ def render_ratio_image(file, settings, max_size=None, layout=None):
     draw_commands = []  # (text, (x, y), font) drawn after the optional border is added
     details_text = ""
 
-    if not include_details:
+    if settings["format"] != "classic":
+        new_img, details_text = _render_format(file, img, (new_w, new_h), settings, layout)
+    elif not include_details:
         new_img = Image.new("RGB", (new_w, new_h), (255, 255, 255))
         new_img.paste(img, ((new_w - w) // 2, (new_h - h) // 2))
     else:
@@ -989,6 +1087,12 @@ def render_ratio_image(file, settings, max_size=None, layout=None):
             if selected[detail_name]:
                 value = all_details[detail_name]
                 details_parts.append(f"ISO: {value}" if detail_name == "ISO" else value)
+
+        spot = _locate(all_details, (detail_font_file,), layout)[3]
+        if not selected["Location"]:
+            spot = ""
+        elif spot:
+            details_parts.append(spot)
 
         divider = "  |  " if selected["Show Divider"] else "   "
         details_text = divider.join(details_parts) if details_parts else ""
@@ -1007,7 +1111,7 @@ def render_ratio_image(file, settings, max_size=None, layout=None):
         text_height = _measure_text(draw, details_text, font)[1]
 
         if selected_ratio in ("1:1", "16:9"):
-            # Left = ISO / Shutter / F-stop / Focal Length, center = title, right = Time / Model / Date.
+            # Left = ISO / Shutter / F-stop / Focal Length, center = title, right = Time / Model / Date / Location.
             top_gap = max(6, int(font_size * 0.18))
             bottom_gap = max(4, int(font_size * 0.10))
             available_image_height = max(1, new_h - (text_height + top_gap + bottom_gap))
@@ -1027,7 +1131,7 @@ def render_ratio_image(file, settings, max_size=None, layout=None):
                 if selected[field]:
                     value = all_details.get(field, "")
                     left_items.append(f"ISO: {value}" if field == "ISO" else value)
-            right_items = [all_details.get(field, "") for field in ["Time", "Camera Model", "Date"] if selected[field]]
+            right_items = [all_details.get(field, "") for field in ["Time", "Camera Model", "Date"] if selected[field]] + [spot]
             left_text = intra_sep.join(v for v in left_items if v)
             right_text = intra_sep.join(v for v in right_items if v)
             center_text = custom_title
@@ -1137,7 +1241,7 @@ def render_ratio_image(file, settings, max_size=None, layout=None):
         for text, (x, y), font_obj in draw_commands:
             draw.text((x + offset_x, y + offset_y), text, fill="black", font=font_obj)
 
-    output_stem = f"{file.stem}{settings['ratio_suffix']}"
+    output_stem = f"{file.stem}{settings['ratio_suffix']}{FORMAT_SUFFIXES[settings['format']]}"
     if include_details and details_text:
         output_stem = f"{output_stem}_Stamped"
     if settings["compress"]:
@@ -1223,7 +1327,7 @@ SETTINGS_DIR = (Path.home() / "AppData" / "Local" / "Aperture" if sys.platform =
                 else Path.home() / ".config" / "Aperture")
 SETTINGS_FILE = SETTINGS_DIR / "settings.json"
 
-DETAIL_KEYS = ["ISO", "Shutter Speed", "F-stop", "Focal Length", "Date", "Time", "Camera Model", "Show Divider"]
+DETAIL_KEYS = ["ISO", "Shutter Speed", "F-stop", "Focal Length", "Date", "Time", "Camera Model", "Location", "Show Divider"]
 MAX_RECENT_TITLES = 12
 LANGUAGES = ("EN", "JP")
 THEMES = ("system", "light", "dark")
@@ -1236,8 +1340,11 @@ def default_settings():
         "app_language": "EN",
         "theme": "system",
         "ratio": "4:5",
+        "format": "classic",     # see FORMAT_SUFFIXES
+        "backdrop": "white",     # behind every format but classic
+        "postcard": "caption",   # postcard design, see formats.POSTCARDS
         "stamped": False,
-        "selected_details": {key: key in ("ISO", "Shutter Speed", "F-stop", "Focal Length") for key in DETAIL_KEYS},
+        "selected_details": {key: key in ("ISO", "Shutter Speed", "F-stop", "Focal Length", "Location") for key in DETAIL_KEYS},
         "detail_font": DEFAULT_DETAIL_FONT,
         "font_size_bottom": 3.0,
         "font_size_left": 3.0,
@@ -1284,6 +1391,12 @@ def normalize_settings(raw):
         settings["ratio"] = raw["ratio"]
     elif "wide_ratio" in raw:  # settings from very old versions
         settings["ratio"] = "1.91:1" if raw["wide_ratio"] else "4:5"
+    if raw.get("format") in FORMAT_SUFFIXES:
+        settings["format"] = raw["format"]
+    if raw.get("backdrop") in formats.BACKDROPS:
+        settings["backdrop"] = raw["backdrop"]
+    if raw.get("postcard") in formats.POSTCARDS:
+        settings["postcard"] = raw["postcard"]
     for key in ("stamped", "add_border", "compress", "panel_open", "tour_done", "print_effects"):
         if isinstance(raw.get(key), bool):
             settings[key] = raw[key]
@@ -1361,6 +1474,9 @@ def build_render_settings(settings, title="", output_dir=None):
         "ratio": ratio,
         "target_ratio": RATIO_VALUES[ratio],
         "ratio_suffix": RATIO_SUFFIXES[ratio],
+        "format": settings.get("format") if settings.get("format") in FORMAT_SUFFIXES else "classic",
+        "backdrop": settings.get("backdrop") if settings.get("backdrop") in formats.BACKDROPS else "white",
+        "postcard": settings.get("postcard") if settings.get("postcard") in formats.POSTCARDS else "caption",
         "include_details": bool(settings.get("stamped")),
         "custom_title": (title or "").strip(),
         "selected_details": {key: bool(details.get(key, False)) for key in DETAIL_KEYS},
@@ -1433,7 +1549,8 @@ def save_lineup(names, output_dir=None, posts_dir=None, label=None):
     return folder, copied, failures
 
 
-OUTPUT_VARIANTS = ("", "_stamped", "_cmp", "_stamped_cmp")
+OUTPUT_VARIANTS = tuple(f"{suffix.lower()}{variant}" for suffix in FORMAT_SUFFIXES.values()
+                        for variant in ("", "_stamped", "_cmp", "_stamped_cmp"))
 
 
 def exported_ratios(stems, output_dir=None):
