@@ -59,13 +59,17 @@ function toolbarActions() {
     ];
   }
   if (isWorkView()) return exportButton();
-  if (!sel.length) return [];
+  const count = S.view === 'exports' ? lineupItems().length : 0;
+  const save = count ? h('button', { id: 'save-lineup', class: 'btn primary', disabled: !!S.ui.savingLineup, title: `${t('lineup_save_tip')} (Ctrl+Enter)`, onClick: saveLineup },
+    h('span', { class: 'lbl' }, icon('download'), t('lineup_save'))) : null;
+  if (!sel.length) return [save];
   const cur = currentItem();
   return [
     h('button', { class: 'btn ghost icon', title: `${t('quick_look')} (Space)`, onClick: () => openViewer(S.view, cur.path) }, icon('eye')),
     h('button', { class: 'btn ghost icon', title: t('show_in_folder'), onClick: () => call('reveal', cur.path) }, icon('folder')),
     h('button', { class: 'btn danger', title: `${t('move_to_bin')} (Delete)`, onClick: () => deleteItems(S.view, sel.map(i => i.path)) },
       icon('trash'), sel.length > 1 ? String(sel.length) : null),
+    save,
   ];
 }
 
@@ -128,6 +132,7 @@ function renderCanvas() {
   const items = S.lists[S.view] || [];
   const sel = selectedItems();
   if (!items.length) { showGuide(emptyGuide(S.view)); return; }
+  if (S.view === 'exports' && (sel.length || lineupItems().length)) { renderPost(); return; }
   if (!sel.length) { showGuide(viewGuide(S.view)); return; }
   const st = ensureStage();
   // Frame/Stitch output is a photo on white paper: the frame itself is the paper, so ratio changes reshape it.
@@ -460,7 +465,11 @@ function viewGuide(view) {
   if (view === 'exports') {
     return guideCard({
       iconName: 'share', title: t('guide_exports_title'), lead: t('guide_exports_lead'),
-      actions: [h('button', { class: 'btn', onClick: () => call('open_folder', 'exports') }, icon('folder'), t('open_folder'))],
+      steps: [
+        step(1, 'active', t('guide_post_1'), [t('guide_post_1d'), ' ', kbd('P')]),
+        step(2, '', t('guide_post_2'), t('guide_post_2d')),
+        step(3, '', t('guide_post_3'), t('guide_post_3d')),
+      ],
     });
   }
   const todo = view === 'edited' ? items.filter(i => !(i.exported || []).includes(S.settings.ratio)) : items;
@@ -535,10 +544,13 @@ function emptyGuide(view) {
 // ---------------------------------------------------------------------------
 // Full-screen viewer
 // ---------------------------------------------------------------------------
-function openViewer(view, path) {
-  const items = visibleItems(view);
+/** list: what next/previous step through (the line-up passes itself, to swipe through a post in order). */
+function openViewer(view, path, list = visibleItems(view)) {
+  // A filter may hide the photo on the canvas: step through the whole list then.
+  const items = [...(list.some(i => i.path === path) ? list : S.lists[view])];
   let idx = items.findIndex(i => i.path === path);
   if (idx < 0) return;
+  const pushes = view === 'exports' && list !== S.lists.exports && items.length > 1 && items.every(i => lineupNumber(i.name));   // a post swipes, the library fades
   const canDelete = view === 'captures' || view === 'exports';
   const bar = h('div', { class: 'viewer-bar' }), photo = h('div', { class: 'viewer-photo' }), chips = h('div', { class: 'viewer-info' });
   const prev = h('button', { class: 'btn icon viewer-nav prev', onClick: () => go(-1) }, icon('chevronLeft'));
@@ -549,10 +561,17 @@ function openViewer(view, path) {
   let seq = 0, lastShow = 0;
 
   /** Put el on top. The photo before it stays underneath until el covers it, so the screen never blinks to black. */
-  const present = async (el, ms) => {
+  const present = async (el, ms, push = 0) => {
     const old = [...photo.children];
     photo.append(el);
-    if (ms && !reducedMotion.matches) {
+    if (ms && push && old.length && !reducedMotion.matches) {
+      const timing = { duration: 320, easing: 'cubic-bezier(.25, .1, .25, 1)', fill: 'both' };
+      const off = photo.clientWidth + 144;       // past the arrows, out of the window
+      const slide = el.animate([{ transform: `translateX(${push * off}px)` }, { transform: 'none' }], timing);
+      for (const o of old) o.animate([{ transform: getComputedStyle(o).transform }, { transform: `translateX(${-push * off}px)` }], timing);
+      await new Promise(r => setTimeout(r, 320));
+      slide.cancel();
+    } else if (ms && !reducedMotion.matches) {
       const easing = 'ease-in-out';
       el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: ms, easing });
       for (const o of old) o.animate([{ opacity: getComputedStyle(o).opacity }, { opacity: 0 }], { duration: ms * 0.6, delay: ms * 0.4, easing, fill: 'both' });
@@ -562,7 +581,7 @@ function openViewer(view, path) {
   };
   const load = async url => { const im = new Image(); im.alt = ''; im.src = url; await im.decode(); return im; };
 
-  const showPhoto = async (item, rapid) => {
+  const showPhoto = async (item, rapid, push) => {
     const mine = ++seq, current = () => mine === seq && root.isConnected;
     const fade = rapid ? 0 : photo.firstChild ? 240 : 320;   // no fades while an arrow key is held
     stage.classList.add('loading');
@@ -575,7 +594,7 @@ function openViewer(view, path) {
       const reduced = Math.max(quick.naturalWidth, quick.naturalHeight) >= px;
       quick.classList.toggle('fill', reduced);     // same size on screen as the full-size image
       stage.classList.remove('loading');
-      await present(quick, fade);
+      await present(quick, fade, push);
       if (!current()) return;
       for (const n of [items[idx + 1], items[idx - 1]]) if (n) new Image().src = stageViewUrl(n.view);   // next/previous open instantly
       if (!reduced) return;                        // already every pixel there is
@@ -591,19 +610,29 @@ function openViewer(view, path) {
     if (current()) stage.classList.remove('loading');
   };
 
-  const show = () => {
+  const pickButton = item => {
+    const n = lineupNumber(item.name);
+    return h('button', { class: 'btn viewer-pick' + (n ? ' on' : ''), title: 'P', onClick: pickCurrent }, icon(n ? 'check' : 'plus'), n ? t('lineup_number', { n }) : t('lineup_add'));
+  };
+  const pickCurrent = () => {
+    togglePicked([items[idx].name]);
+    bar.querySelector('.viewer-pick').replaceWith(pickButton(items[idx]));
+  };
+
+  const show = (dir = 0) => {
     const item = items[idx], now = performance.now();
     const rapid = now - lastShow < 180;
     lastShow = now;
     fill(bar,
       h('button', { class: 'btn', onClick: close }, icon('x'), t('close')),
+      view === 'exports' ? pickButton(item) : null,
       h('div', { class: 'name' }, item.name, h('span', { class: 'sub' }, `${idx + 1} / ${items.length}`)),
       h('button', { class: 'btn icon', title: t('open_default'), onClick: () => call('open_file', item.path) }, icon('external')),
       h('button', { class: 'btn icon', title: t('show_in_folder'), onClick: () => call('reveal', item.path) }, icon('folder')),
       canDelete ? h('button', { class: 'btn icon danger', title: t('move_to_bin'), onClick: removeCurrent }, icon('trash')) : null);
     prev.classList.toggle('hidden', idx === 0);
     next.classList.toggle('hidden', idx === items.length - 1);
-    showPhoto(item, rapid);
+    showPhoto(item, rapid, pushes ? dir : 0);
     call('photo_details', item.path).then(d => {
       if (!d || items[idx] !== item) return;
       const parts = [d['Camera Model'], d['Focal Length'], d['F-stop'], d['Shutter Speed'], d.ISO && 'ISO ' + d.ISO,
@@ -612,7 +641,7 @@ function openViewer(view, path) {
       chips.replaceChildren(...parts.filter(Boolean).map(p => h('span', { class: 'vchip' }, p)));
     });
   };
-  const go = d => { const n = idx + d; if (n >= 0 && n < items.length) { idx = n; show(); } };
+  const go = d => { const n = idx + d; if (n >= 0 && n < items.length) { idx = n; show(d); } };
   async function removeCurrent() {
     const item = items[idx];
     if (await deleteItems(view, [item.path])) {
@@ -627,6 +656,7 @@ function openViewer(view, path) {
       if (e.key === 'Escape' || e.key === ' ') { e.preventDefault(); close(); }
       else if (e.key === 'ArrowLeft') { e.preventDefault(); go(-1); }
       else if (e.key === 'ArrowRight') { e.preventDefault(); go(1); }
+      else if (view === 'exports' && !e.ctrlKey && e.key.toLowerCase() === 'p') { e.preventDefault(); pickCurrent(); }
       else if (e.key === 'Delete' && canDelete) { e.preventDefault(); removeCurrent(); }
     },
   };

@@ -43,6 +43,7 @@ RAW_EXTENSIONS = (".nef",)
 CAPTURE_SUBDIR = "100NZ502"
 EDITED_SUBDIR = "Edited"
 BORDERED_SUBDIR = "Bordered"
+POSTS_SUBDIR = "Posts"
 
 SD_CARD_PATH = Path("F:/DCIM/100NZ502")
 
@@ -1244,6 +1245,8 @@ def default_settings():
         "padding_percent": 3.0,
         "compress": False,
         "recent_titles": [],
+        "lineup": [],            # exports picked for posting: file names, in order
+        "ig_name": "",           # name shown on the post preview in Exports
         "accent": "sun",
         "tile_size": 112,        # thumbnail size in the library panel (px)
         "panel_width": 296,      # library panel width (px)
@@ -1305,6 +1308,11 @@ def normalize_settings(raw):
             if title and title not in cleaned:
                 cleaned.append(title)
         settings["recent_titles"] = cleaned[:MAX_RECENT_TITLES]
+    if isinstance(raw.get("ig_name"), str):
+        settings["ig_name"] = re.sub(r"[^A-Za-z0-9._]", "", raw["ig_name"])[:30]
+    lineup = raw.get("lineup")
+    if isinstance(lineup, list):
+        settings["lineup"] = list(dict.fromkeys(n for n in lineup if isinstance(n, str) and n))
     window = raw.get("window")
     if isinstance(window, dict) and all(isinstance(window.get(k), int) for k in ("x", "y", "width", "height")):
         settings["window"] = {k: window[k] for k in ("x", "y", "width", "height")}
@@ -1391,6 +1399,38 @@ def list_photos(directory, extensions=IMAGE_EXTENSIONS, newest_first_by="number"
     else:
         entries.sort(key=lambda e: (extract_number(e["name"]), e["name"]), reverse=True)
     return entries
+
+
+def save_lineup(names, output_dir=None, posts_dir=None, label=None):
+    """Copy exports into a new Edited/Posts/<date> folder as 01_name, 02_name... in the given order.
+
+    Returns (folder, copied_count, failures). Never touches the exports or an earlier folder.
+    """
+    output_dir = Path(output_dir or OUTPUT_DIR)
+    posts_dir = Path(posts_dir or get_edited_dir() / POSTS_SUBDIR)
+    label = label or datetime.now().strftime("%Y-%m-%d")
+    posts_dir.mkdir(parents=True, exist_ok=True)
+    folder, number = posts_dir / label, 2
+    while True:
+        try:
+            folder.mkdir()
+            break
+        except FileExistsError:
+            folder = posts_dir / f"{label} ({number})"
+            number += 1
+    copied, failures = 0, []
+    digits = max(2, len(str(len(names))))
+    for index, name in enumerate(names, 1):
+        try:
+            if Path(name).name != name:
+                raise ValueError("not a file in Exports")
+            shutil.copy2(output_dir / name, folder / f"{index:0{digits}d}_{name}")
+            copied += 1
+        except (OSError, ValueError) as e:
+            failures.append(f"{name}: {e}")
+    if not copied and not any(folder.iterdir()):
+        folder.rmdir()
+    return folder, copied, failures
 
 
 OUTPUT_VARIANTS = ("", "_stamped", "_cmp", "_stamped_cmp")

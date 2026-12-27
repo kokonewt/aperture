@@ -424,7 +424,7 @@ class Api:
             for key, value in patch.items():
                 if key == "selected_details" and isinstance(value, dict):
                     merged["selected_details"] = {**merged["selected_details"], **value}
-                elif key not in ("root_dir", "window"):
+                elif key not in ("root_dir", "window", "lineup"):
                     merged[key] = value
             window = merged.get("window")
             self._settings = core.normalize_settings(merged)
@@ -507,6 +507,17 @@ class Api:
             entries = core.list_photos(folder, extensions=core.JPEG_EXTENSIONS)
             return {"items": self._items(entries, raws=core.raw_stems()), "folder": str(folder), "exists": folder.is_dir()}
         return {"items": [], "folder": "", "exists": False}
+
+    def set_lineup(self, names):
+        """Remember which exports are picked for posting, in order."""
+        with self._settings_lock:
+            self._settings["lineup"] = core.normalize_settings({"lineup": names})["lineup"]
+            self._save()
+        return True
+
+    def save_lineup(self, names):
+        folder, count, failures = core.save_lineup([str(n) for n in names or []])
+        return {"folder": str(folder), "count": count, "failures": failures}
 
     def counts(self):
         if core.APP_ROOT_DIR is None:

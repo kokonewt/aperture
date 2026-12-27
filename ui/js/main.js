@@ -4,6 +4,7 @@
 async function boot() {
   const b = await api().bootstrap();
   S.settings = b.settings; S.paths = b.paths; S.fonts = b.fonts; S.ratios = b.ratios;
+  S.lineup = b.settings.lineup || [];
   S.detailKeys = b.detail_keys; S.version = b.version;
   if (b.busy) S.task = { kind: b.busy, fraction: 0, done: 0, total: 0, name: '' };
   if (b.dropped && b.dropped.length) S.view = 'dropped';
@@ -109,6 +110,7 @@ async function setView(view) {
   if (LIB_VIEWS.includes(view)) {
     const before = listSig(view);
     await loadList(view);
+    if (S.view === view) renderLineup();
     if (S.view === view && listSig(view) !== before) { renderPanel(); renderToolbar(); renderCanvas(); renderInspector(); }
   }
   if (view === 'import') {
@@ -245,7 +247,7 @@ function bindGlobalEvents() {
       return;
     }
     if (ctrl && ['1', '2', '3'].includes(e.key)) { e.preventDefault(); setMode(MODES[Number(e.key) - 1]); return; }
-    if (ctrl && e.key === 'Enter') { e.preventDefault(); runExport(); return; }
+    if (ctrl && e.key === 'Enter') { e.preventDefault(); if (S.view === 'exports') saveLineup(); else runExport(); return; }
     if (ctrl && key === 's') { e.preventDefault(); saveInfo(); return; }
     if (ctrl && e.key === ',') { e.preventDefault(); setView('settings'); return; }
     if (ctrl && key === 'b') { e.preventDefault(); if (isLibView()) togglePanel(); return; }
@@ -261,6 +263,13 @@ function bindGlobalEvents() {
     if (!isLibView()) return;
     if (ctrl && key === 'a') { e.preventDefault(); guardInfo().then(ok => ok && selectAll()); return; }
     if (e.key === 'Escape') { guardInfo().then(ok => ok && clearSelection()); return; }
+    if (S.view === 'exports') {
+      if (ctrl && (key === 'z' || key === 'y')) { e.preventDefault(); undoLineup(key === 'y' || e.shiftKey); return; }
+      if (key === 'p' && !ctrl) { e.preventDefault(); togglePicked(selectedNames()); return; }
+      if (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) { e.preventDefault(); nudgeInLineup(e.key === 'ArrowLeft' ? -1 : 1); return; }
+    }
+    // Arrow keys follow the last click: they swipe the post, or browse the library.
+    if (S.view === 'exports' && S.ui.exportsFocus === 'post' && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) { e.preventDefault(); stepPost(e.key === 'ArrowLeft' ? -1 : 1); return; }
     const arrows = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
     if (arrows[e.key]) { e.preventDefault(); const shift = e.shiftKey; guardInfo().then(ok => ok && moveFocus(...arrows[e.key], shift)); return; }
     if (e.key === '[' || e.key === ']') { e.preventDefault(); stepCurrent(e.key === ']' ? 1 : -1); return; }
@@ -278,6 +287,8 @@ function bindGlobalEvents() {
   });
   window.addEventListener('blur', () => { if (S.ui.stage) S.ui.stage.root.classList.remove('comparing'); });
 
+  $('#panel').addEventListener('pointerdown', () => { S.ui.exportsFocus = 'library'; }, true);
+  for (const id of ['#canvas', '#lineup']) $(id).addEventListener('pointerdown', () => { S.ui.exportsFocus = 'post'; }, true);
   document.addEventListener('contextmenu', e => { if (!isTyping(e.target)) e.preventDefault(); });
 
   const overlay = $('#drop-overlay');

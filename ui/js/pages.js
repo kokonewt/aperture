@@ -148,7 +148,8 @@ function renderSettings() {
     ['Ctrl+1 / 2 / 3', t('sc_tabs')], ['Ctrl+Enter', t('sc_export')], ['Ctrl+S', t('sc_save')],
     ['Ctrl+A \u00b7 Esc', t('sc_select')], ['\u2190 \u2191 \u2192 \u2193', t('sc_move')], ['[ \u00b7 ]', t('sc_step')],
     ['Space', t('sc_quicklook')], [t('hold') + ' C', t('sc_compare')], ['Delete', t('sc_delete')],
-    ['Ctrl+B', t('sc_panel')], ['Ctrl+= / \u2212', t('sc_zoom')], ['F5', t('sc_refresh')], ['Ctrl+,', t('sc_settings')],
+    ['Ctrl+B', t('sc_panel')], ['Ctrl+= / \u2212', t('sc_zoom')], ['F5', t('sc_refresh')],
+    ['P', t('sc_pick')], ['Alt+\u2190 \u2192', t('sc_reorder')], ['Ctrl+Z', t('sc_undo')], ['Ctrl+,', t('sc_settings')],
   ];
   return h('div', { class: 'page' },
     h('h1', { class: 'page-title' }, t('nav_settings')),

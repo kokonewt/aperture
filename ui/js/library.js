@@ -58,6 +58,7 @@ const tiles = new Map();   // `${view}|${path}` -> tile element (kept so thumbna
 
 function renderPanel() {
   const inner = $('#panel-vt');
+  renderLineup();
   if (!isLibView()) { inner.replaceChildren(); S.ui.panelBody = null; S.ui.grid = null; return; }
   const view = S.view, items = S.lists[view] || [];
   const tools = [];
@@ -75,7 +76,11 @@ function renderPanel() {
       { value: 'all', label: t('filter_all') },
       { value: 'todo', label: t('filter_todo'), title: t('filter_todo_tip', { ratio: S.settings.ratio }) },
       { value: 'done', label: t('filter_done') },
-    ], S.filter, v => { S.filter = v; renderPanelBody(); renderPanelFoot(); if (!S.sel[view].size) renderCanvas(); }, 'small') : null);
+    ], S.filter, v => { S.filter = v; renderPanelBody(); renderPanelFoot(); if (!S.sel[view].size) renderCanvas(); }, 'small') : null,
+    view === 'exports' && items.length ? segmented([
+      { value: 'all', label: t('filter_all') },
+      { value: 'left', label: t('filter_left'), title: t('filter_left_tip') },
+    ], S.exportFilter, v => { S.exportFilter = v; renderPanelBody(); renderPanelFoot(); }, 'small') : null);
   const body = h('div', { class: 'panel-body' });
   let scrollFrame = 0;
   body.addEventListener('scroll', () => { if (!scrollFrame) scrollFrame = requestAnimationFrame(() => { scrollFrame = 0; renderWindow(); }); }, { passive: true });
@@ -83,6 +88,12 @@ function renderPanel() {
   panelObserver.observe(body);
   body.addEventListener('click', onGridClick);
   body.addEventListener('dblclick', onGridDblClick);
+  if (view === 'exports') body.addEventListener('pointerdown', e => {
+    const tile = tileFromEvent(e);
+    if (!tile || e.target.closest('.pick')) return;
+    // Dragging a selected photo takes the whole selection, in the order it was clicked.
+    beginPhotoDrag(e, () => (S.sel.exports.has(tile._item.path) ? selectedNames() : [tile._item.name]), false);
+  });
   body.addEventListener('contextmenu', onGridContext);
   const foot = h('div', { class: 'panel-foot' });
   S.ui.panelBody = body; S.ui.panelFoot = foot;
@@ -176,7 +187,7 @@ function renderWindow() {
   for (let i = first; i <= last; i++) {
     const item = g.items[i], key = `${view}|${item.path}`;
     let tile = tiles.get(key);
-    if (!tile) { tile = makeTile(item); tiles.set(key, tile); }
+    if (!tile) { tile = makeTile(item, view); tiles.set(key, tile); }
     updateTile(tile, item, view, curPath);
     const pos = `${GRID_PAD + (i % cols) * step}|${GRID_PAD + Math.floor(i / cols) * step}|${size}`;
     if (tile._pos !== pos) {
@@ -229,6 +240,9 @@ function renderPanelFoot() {
 }
 
 function renderPanelEmpty(view) {
+  if (view === 'exports' && (S.lists.exports || []).length) {
+    return h('div', { class: 'panel-empty' }, icon('checkCircle'), h('div', { class: 't1' }, t('lineup_all_in')), h('div', { class: 't2' }, t('lineup_all_in_body')));
+  }
   const filtered = view === 'edited' && S.filter !== 'all' && (S.lists.edited || []).length;
   if (filtered) {
     return h('div', { class: 'panel-empty' }, icon('checkCircle'),
@@ -246,7 +260,7 @@ function renderPanelEmpty(view) {
     view === 'edited' ? h('button', { class: 'btn', onClick: () => call('open_folder', 'edited') }, icon('folder'), t('open_folder')) : null);
 }
 
-function makeTile(item) {
+function makeTile(item, view) {
   const img = h('img', { alt: '', decoding: 'async' });
   const tile = h('div', { class: 'tile', dataset: { path: item.path }, title: item.name },
     img, h('div', { class: 'badges' }), h('div', { class: 'check' }, icon('check')), h('div', { class: 'name' }, item.name));
@@ -255,6 +269,7 @@ function makeTile(item) {
     if (!tile.querySelector('.broken-note')) tile.append(h('div', { class: 'broken-note' }, icon('alert'), t('cannot_read')));
     tile.classList.add('broken');
   });
+  if (view === 'exports') { tile._pick = h('button', { class: 'pick' }); tile.append(tile._pick); }
   img.src = item.thumb;
   tile._img = img;
   tile._thumb = item.thumb;
@@ -270,6 +285,15 @@ function updateTile(tile, item, view, curPath = (currentItem(view) || {}).path) 
   tile.classList.toggle('selected', selected);
   tile.classList.toggle('current', selected && sel.size > 1 && curPath === item.path);
   if (view === 'exports' && S.fresh.delete(item.path)) develop(tile, 2200);   // printed since Exports was last open
+  if (tile._pick) {
+    const n = lineupNumber(item.name);
+    if (tile._pickN !== n) {
+      tile._pickN = n;
+      tile.classList.toggle('picked', n > 0);
+      tile._pick.title = `${t(n ? 'lineup_remove' : 'lineup_add')} (P)`;
+      tile._pick.replaceChildren(n ? String(n) : icon('plus'));
+    }
+  }
   // Badges don't depend on the selection: rebuild them only when what they show changes.
   const sig = `${(item.exported || []).join(',')}|${S.settings.ratio}|${view === 'captures' ? item.has_raw : ''}|${S.settings.app_language}`;
   if (tile._badgeSig === sig) return;
@@ -294,6 +318,7 @@ const tileFromEvent = e => e.target.closest('.tile');
 
 async function onGridClick(e) {
   const tile = tileFromEvent(e);
+  if (tile && e.target.closest('.pick')) { togglePicked([tile._item.name]); return; }
   const mods = { shiftKey: e.shiftKey, ctrlKey: e.ctrlKey, metaKey: e.metaKey };
   if (!tile && (e.ctrlKey || e.shiftKey)) return;
   if (!tile && !e.target.closest('.grid')) return;   // clicks on the empty state
@@ -322,7 +347,7 @@ function selectWithModifiers(path, e = {}) {
 
 function onGridDblClick(e) {
   const tile = tileFromEvent(e);
-  if (tile) openViewer(S.view, tile.dataset.path);
+  if (tile && !e.target.closest('.pick')) openViewer(S.view, tile.dataset.path);
 }
 
 function onGridContext(e) {
@@ -338,6 +363,10 @@ function onGridContext(e) {
     { label: t('show_in_folder'), icon: 'folder', action: () => call('reveal', path) },
     'sep',
   ];
+  if (view === 'exports') {
+    const names = selectedNames();
+    items.unshift({ label: names.every(lineupNumber) ? t('lineup_remove') : t('lineup_add'), icon: names.every(lineupNumber) ? 'x' : 'plus', action: () => togglePicked(names) }, 'sep');
+  }
   if (view === 'dropped') items.push({ label: tn('remove_from_list', paths.length), icon: 'x', action: () => removeDropped(paths) });
   else items.push({ label: tn('move_n_to_bin', paths.length), icon: 'trash', destructive: true, action: () => deleteItems(view, paths) });
   showMenu({ x: e.clientX, y: e.clientY }, items);
@@ -372,6 +401,7 @@ function selectionChanged() {
   S.info = S.info && S.info.key === selectedItems().map(i => i.path).join('|') ? S.info : null;
   S.details = null;
   refreshTileStates();
+  if (S.view === 'exports') renderLineup();
   renderPanelFoot();
   renderToolbar();
   renderCanvas();
@@ -380,6 +410,7 @@ function selectionChanged() {
 
 /** Step the canvas through the selected photos without changing the selection. */
 function stepCurrent(delta) {
+  if (S.view === 'exports') { stepPost(delta); return; }
   const sel = selectedItems();
   if (sel.length < 2) return;
   const idx = Math.max(0, sel.findIndex(i => i.path === (currentItem() || {}).path));

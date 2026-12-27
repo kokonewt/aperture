@@ -17,6 +17,8 @@ Layout, from left to right: **rail** (views) | **library panel** (photo list, re
 | [ui/js/base.js](../ui/js/base.js) | Shared state `S`, the `h()`/`add()`/`fill()` DOM helpers, i18n (`t`, `tn`), constants, `call()` to Python, motion helpers (`navigate()` view transitions, `leave()`). |
 | [ui/js/controls.js](../ui/js/controls.js) | Reusable controls: segmented, section, switch/slider/nav rows, reveal and disclosure, ratio picker, dialogs, menus, toasts. |
 | [ui/js/print.js](../ui/js/print.js) | Print effects (printer on export, scanner on import, developing photos) and the live sample prints in Settings. |
+| [ui/js/lineup.js](../ui/js/lineup.js) | The line-up strip in Exports: picking, drag reordering, undo and "Save in Order". Holds file names only and never moves or deletes exports. |
+| [ui/js/post.js](../ui/js/post.js) | The Exports canvas: the line-up as an Instagram-style carousel with push transitions and swiping. |
 | [ui/js/library.js](../ui/js/library.js) | Rail, library panel (tiles, selection, filter, zoom, resizer), list loading and deletion. |
 | [ui/js/canvas.js](../ui/js/canvas.js) | Toolbar, the canvas stage (morphing frame, cross-fade, compare), live preview, empty-state guides, full-screen viewer. |
 | [ui/js/inspector.js](../ui/js/inspector.js) | Frame / Stitch / Info inspectors and the Captures/Exports details panel, plus the map sheet. |
@@ -28,7 +30,7 @@ Layout, from left to right: **rail** (views) | **library panel** (photo list, re
 
 ### Folder layout (derived from the user-chosen root)
 - `ROOT/100NZ502`: camera captures (JPG); RAW files in `ROOT/100NZ502/NEFs`
-- `ROOT/Edited`: Lightroom exports; framed output in `ROOT/Edited/Bordered`
+- `ROOT/Edited`: Lightroom exports; framed output in `ROOT/Edited/Bordered`; numbered post sets in `ROOT/Edited/Posts/<date>`
 - The SD card is found by scanning removable drives for `DCIM/100NZ502`.
 
 Settings live in `%USERPROFILE%/AppData/Local/Aperture/settings.json` (`core.load_settings` / `core.save_settings`, normalized by `core.normalize_settings`). Imported stamp fonts (TTF/OTF) go in the `fonts` folder beside it; resolve any stamp font with `core.font_path()`.

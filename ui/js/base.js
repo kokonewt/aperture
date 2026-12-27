@@ -100,7 +100,7 @@ const isJpeg = path => /\.jpe?g$/i.test(path);
 
 const S = {
   settings: {}, paths: {}, fonts: [], ratios: [], detailKeys: [], version: '',
-  view: 'edited', mode: 'frame', filter: 'all',
+  view: 'edited', mode: 'frame', filter: 'all', exportFilter: 'all', lineup: [],
   lists: {}, meta: {}, counts: {}, sel: {}, anchor: {}, focus: {},
   title: '', stitchOrder: [], task: null, sd: null, raws: null, info: null, details: null,
   overlays: [], ui: {}, fresh: new Set(),
@@ -112,6 +112,7 @@ const isWorkView = (v = S.view) => WORK_VIEWS.includes(v) && S.paths.root_ok;
 
 function visibleItems(view = S.view) {
   const items = S.lists[view] || [];
+  if (view === 'exports' && S.exportFilter === 'left') return items.filter(i => !lineupNumber(i.name));
   if (view !== 'edited' || S.filter === 'all') return items;
   const ratio = S.settings.ratio;
   return items.filter(i => (S.filter === 'done') === (i.exported || []).includes(ratio));
@@ -151,12 +152,32 @@ async function call(method, ...args) {
 // ---------------------------------------------------------------------------
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 
+let activeTransition = null;
+
+/* A view transition covers the page, and the browser drops clicks that land on it. End it on the press
+   and hand the click to whatever is really under the pointer. */
+window.addEventListener('pointerdown', e => {
+  if (!activeTransition) return;
+  activeTransition.skipTransition();
+  const swallowed = e.target === document.documentElement;
+  if (!swallowed || e.button !== 0) return;
+  window.addEventListener('click', c => {
+    if (c.target !== document.documentElement) return;
+    const el = document.elementFromPoint(c.clientX, c.clientY);
+    if (!el || el === document.documentElement) return;
+    c.stopPropagation();
+    el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window, clientX: c.clientX, clientY: c.clientY,
+      ctrlKey: c.ctrlKey, shiftKey: c.shiftKey, metaKey: c.metaKey, altKey: c.altKey }));
+  }, { capture: true, once: true });
+}, true);
+
 /** Run a synchronous DOM update as a view transition (cross-fade + rise), when available. */
 function navigate(update) {
   if (!document.startViewTransition || reducedMotion.matches || S.overlays.length) { update(); return; }
   try {
     const vt = document.startViewTransition(update);
-    vt.finished.catch(() => {});
+    activeTransition = vt;
+    vt.finished.catch(() => {}).finally(() => { if (activeTransition === vt) activeTransition = null; });
     vt.ready.catch(() => {});
   } catch (e) {
     update();
