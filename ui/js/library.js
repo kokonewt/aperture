@@ -26,20 +26,17 @@ function renderRail() {
     h('div', { class: 'rail-spacer' }),
     item('settings', 'gear', t('nav_settings'), U.found ? h('span', { class: 'rail-dot news' }) : null));
   const rail = $('#rail');
-  const prevY = S.ui.railPillY;
+  const before = rail.querySelector('.rail-pill:not(.off)'), from = before && new DOMMatrix(getComputedStyle(before).transform).m42;
   rail.replaceChildren(h('div', { class: 'brand-mark', title: 'Aperture' }, icon('aperture')), items);
-  // Slide the pill from where it was to the active item.
+  // Slide the pill from where it is on screen to the active item. The rail is also redrawn without a new view: then it stays still.
   const active = items.querySelector('.rail-item.active');
   if (!active) { pill.classList.add('off'); return; }
   const y = active.offsetTop;
-  if (prevY != null && prevY !== y && !reducedMotion.matches) {
-    pill.style.transition = 'none';
-    pill.style.transform = `translateY(${prevY}px)`;
-    pill.getBoundingClientRect();
-    pill.style.transition = '';
-  }
+  pill.style.transition = 'none';
+  pill.style.transform = `translateY(${from == null || reducedMotion.matches ? y : from}px)`;
+  pill.getBoundingClientRect();
+  pill.style.transition = '';
   pill.style.transform = `translateY(${y}px)`;
-  S.ui.railPillY = y;
 }
 
 function nudgeRail(view) {

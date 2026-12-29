@@ -33,7 +33,7 @@ import updates
 from models import ModelError
 
 APP_NAME = "Aperture"
-APP_VERSION = "6.5"
+APP_VERSION = "6.6"
 
 UI_DIR = Path(core.resource_path("ui"))
 LOCALES_DIR = Path(core.resource_path("locales"))

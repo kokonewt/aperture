@@ -1,14 +1,14 @@
 {
-  "version": "6.5",
-  "url": "https://raw.githubusercontent.com/kokonewt/aperture/main/dist/ApertureV6.5.exe",
-  "size": 70372887,
-  "sha256": "c58ab497dd3695f3eb3e851a499268d550c722a8feac73d79aa0178e9afb379a",
+  "version": "6.6",
+  "url": "https://raw.githubusercontent.com/kokonewt/aperture/main/dist/ApertureV6.6.exe",
+  "size": 70370678,
+  "sha256": "a8a5f2d624579d11361bdf1ef5b2005afe5b07b64faf457d6aed5c21d20e99d6",
   "notes": {
     "en": [
-      "Aperture finds new versions on GitHub by itself and installs them with one click, in Settings."
+      "The highlight in the left bar no longer jumps when you check for updates or the bar refreshes."
     ],
     "jp": [
-      "新しいバージョンをGitHubで自動的に見つけ、「設定」からワンクリックでインストールできるようになりました。"
+      "アップデートの確認時や左側のバーの更新時に、選択中のタブのハイライトが動いてしまう問題を修正しました。"
     ]
   }
 }

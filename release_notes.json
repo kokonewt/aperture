@@ -1,4 +1,12 @@
 {
+  "6.6": {
+    "en": [
+      "The highlight in the left bar no longer jumps when you check for updates or the bar refreshes."
+    ],
+    "jp": [
+      "アップデートの確認時や左側のバーの更新時に、選択中のタブのハイライトが動いてしまう問題を修正しました。"
+    ]
+  },
   "6.5": {
     "en": [
       "Aperture finds new versions on GitHub by itself and installs them with one click, in Settings."
