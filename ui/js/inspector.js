@@ -13,6 +13,14 @@ function renderInspector() {
     return;
   }
   let content;
+  if (S.view === 'exports') {                                     // the post on top stays in place, only the details below change
+    const panel = postPanel();
+    if (box.firstElementChild !== S.ui.stagingInspector || !panel.isConnected) box.replaceChildren(S.ui.stagingInspector = h('div', { class: 'insp-inner' }, panel, h('div')));
+    fill(S.ui.stagingInspector.lastElementChild, detailsInspector());
+    if (S.ui.inspKey !== key) box.scrollTop = 0;
+    S.ui.inspKey = key;
+    return;
+  }
   if (isWorkView()) content = S.mode === 'frame' ? frameInspector() : S.mode === 'stitch' ? stitchInspector() : infoInspector();
   else content = detailsInspector();
   box.replaceChildren(h('div', { class: 'insp-inner' }, content));

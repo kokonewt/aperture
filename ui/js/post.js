@@ -1,10 +1,11 @@
 'use strict';
-/* The canvas in Exports: the line-up as an Instagram-style post. Photos push sideways with the arrows,
+/* The canvas in Staging: the line-up as an Instagram-style post. Photos push sideways with the arrows,
    a drag, a trackpad swipe or the keyboard. Every photo is cropped to the first one's shape, as in a
    real carousel. A photo that isn't picked yet (or a multi-selection) is shown as a post of its own. */
 
-const POST_RATIOS = [3 / 4, 1.91];   // tallest and widest shapes Instagram shows
+const POST_RATIOS = [4 / 5, 1.91];   // tallest and widest shapes Instagram's API takes (SHAPES in instagram.py cuts the same way)
 const POST_CHROME = 100;             // header + action row (px)
+const POST_CAPTION = 74;             // the text below, when there is one (px)
 const POST_GIVE = 36;                // how far the first and last photo can be pulled past the end (px)
 const photoRatios = new Map();       // thumb url -> width / height
 
@@ -33,20 +34,23 @@ function ensurePost() {
   const prev = h('button', { class: 'post-nav prev', title: `${t('prev')} ([)`, onClick: () => stepPost(-1) }, icon('chevronLeft'));
   const next = h('button', { class: 'post-nav next', title: `${t('next')} (])`, onClick: () => stepPost(1) }, icon('chevronRight'));
   const view = h('div', { class: 'post-view' }, track, counter, prev, next);
-  const name = h('input', { class: 'post-name', type: 'text', value: S.settings.ig_name, placeholder: t('post_name'), title: t('post_name_tip'), spellcheck: 'false', maxlength: 30 });
+  const name = S.instagram ? h('span', { class: 'post-name' }, S.instagram.username) : h('input', { class: 'post-name', type: 'text', value: S.settings.ig_name, placeholder: t('post_name'), title: t('post_name_tip'), spellcheck: 'false', maxlength: 30 });
   name.addEventListener('change', async () => {
     await setSetting({ ig_name: name.value }, { rerender: false, preview: false });
     name.value = S.settings.ig_name;    // cleaned up by Python
+    renderPostCaption();
   });
   name.addEventListener('keydown', e => { if (e.key === 'Enter') name.blur(); });
+  const caption = h('div', { class: 'post-caption' });
   const side = h('div', { class: 'post-side' }), dots = h('div', { class: 'post-dots' });
   const card = h('div', { class: 'post' },
     h('div', { class: 'post-head' }, h('div', { class: 'post-avatar' }, icon('aperture')), name, side),
     view,
-    h('div', { class: 'post-actions', 'aria-hidden': 'true' }, icon('heart'), icon('comment'), icon('repost'), icon('send'), dots, icon('bookmark', 'end')));
+    h('div', { class: 'post-actions', 'aria-hidden': 'true' }, icon('heart'), icon('comment'), icon('repost'), icon('send'), dots, icon('bookmark', 'end')),
+    caption);
   const root = h('div', { class: 'post-stage' }, card);
   canvas.replaceChildren(root);
-  post = S.ui.post = { root, card, view, track, counter, prev, next, side, dots, slides: [], items: [], index: 0, sig: '' };
+  post = S.ui.post = { root, card, view, track, counter, prev, next, side, dots, caption, slides: [], items: [], index: 0, sig: '' };
   bindSwipe(post);
   view.addEventListener('dblclick', e => {
     if (e.target.closest('button')) return;
@@ -55,6 +59,7 @@ function ensurePost() {
   });
   postObserver.disconnect();
   postObserver.observe(root);
+  renderPostCaption();
   return post;
 }
 
@@ -86,6 +91,15 @@ function renderPost() {
   post.view.title = items[index].name;
   fill(post.side, picked ? icon('more')
     : h('button', { class: 'btn tint', title: 'P', onClick: () => togglePicked(items.map(i => i.name)) }, icon('plus'), t('lineup_add')));
+}
+
+/** The title and description, the way Instagram shows them: after the name, and cut off when long. */
+function renderPostCaption() {
+  const post = S.ui.post, text = postCaption();
+  if (!post) return;
+  post.caption.classList.toggle('hidden', !text);
+  fill(post.caption, h('b', null, (S.instagram && S.instagram.username) || S.settings.ig_name || t('post_name')), ' ', text);
+  layoutPost();
 }
 
 function makeSlide(item) {
@@ -121,7 +135,7 @@ function layoutPost() {
   if (!post || !post.root.isConnected || !post.items.length) return;
   const ratio = clamp(photoRatios.get(post.items[0].thumb) || 4 / 5, ...POST_RATIOS);
   const r = post.root.getBoundingClientRect();
-  const w = Math.max(180, Math.floor(Math.min(640, r.width - 32, (r.height - POST_CHROME - 16) * ratio)));
+  const w = Math.max(180, Math.floor(Math.min(640, r.width - 32, (r.height - POST_CHROME - (postCaption() ? POST_CAPTION : 0) - 16) * ratio)));
   post.card.style.width = w + 'px';
   post.view.style.height = Math.round(w / ratio) + 'px';
 }

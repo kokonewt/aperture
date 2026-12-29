@@ -2,7 +2,7 @@
 /* Rail (navigation), library panel (photo list), selection and file operations. */
 
 // ---------------------------------------------------------------------------
-// Rail - ordered like the workflow: card -> develop -> edited -> exports
+// Rail - ordered like the workflow: card -> develop -> edited -> staging ("exports" in the code)
 // ---------------------------------------------------------------------------
 function renderRail() {
   const c = S.counts;
@@ -298,7 +298,7 @@ function updateTile(tile, item, view, curPath = (currentItem(view) || {}).path) 
   const selected = sel.has(item.path);
   tile.classList.toggle('selected', selected);
   tile.classList.toggle('current', selected && sel.size > 1 && curPath === item.path);
-  if (view === 'exports' && S.fresh.delete(item.path)) develop(tile, 2200);   // printed since Exports was last open
+  if (view === 'exports' && S.fresh.delete(item.path)) develop(tile, 2200);   // printed since Staging was last open
   if (tile._pick) {
     const n = lineupNumber(item.name);
     if (tile._pickN !== n) {

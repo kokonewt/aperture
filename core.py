@@ -504,7 +504,9 @@ def _read_raw_exif_piexif(filepath):
     exif_ifd = exif_dict.get("Exif") or {}
     gps = exif_dict.get("GPS") or {}
     return {
+        "make": zeroth.get(piexif.ImageIFD.Make),
         "model": zeroth.get(piexif.ImageIFD.Model),
+        "lens": exif_ifd.get(piexif.ExifIFD.LensModel),
         "keywords": zeroth.get(piexif.ImageIFD.XPKeywords),
         "iso": exif_ifd.get(piexif.ExifIFD.ISOSpeedRatings),
         "exposure": exif_ifd.get(piexif.ExifIFD.ExposureTime),
@@ -526,7 +528,9 @@ def _read_raw_exif_pil(filepath):
         exif_ifd = exif.get_ifd(0x8769)
         gps = exif.get_ifd(0x8825)
     return {
-        "model": exif.get(272),  # 272 = Model (271 is Make, e.g. "NIKON CORPORATION")
+        "make": exif.get(271),   # e.g. "NIKON CORPORATION"
+        "model": exif.get(272),
+        "lens": exif_ifd.get(42036),
         "keywords": exif.get(40094),
         "iso": exif_ifd.get(34855),
         "exposure": exif_ifd.get(33434),
@@ -540,6 +544,26 @@ def _read_raw_exif_pil(filepath):
         "alt": gps.get(6),
         "alt_ref": gps.get(5),
     }
+
+
+def _read_exif(filepath):
+    """The EXIF fields Aperture uses, as stored in the file; None when it can't be read."""
+    if is_raw(filepath):
+        try:
+            return rawfile.exif_fields(filepath)
+        except (OSError, rawfile.RawError) as e:
+            print(f"Error reading {filepath}: {e}")
+            return None
+    if piexif is not None:  # piexif is more reliable for Nikon files
+        try:
+            return _read_raw_exif_piexif(filepath)
+        except Exception as e:
+            debug(f"EXIF: piexif error for {filepath}: {e}, trying PIL")
+    try:
+        return _read_raw_exif_pil(filepath)
+    except Exception as e:
+        print(f"Error extracting EXIF from {filepath}: {e}")
+        return None
 
 
 def get_photo_details(filepath):
@@ -558,24 +582,9 @@ def get_photo_details(filepath):
         "Category": "N/A"
     }
 
-    raw = None
-    if is_raw(filepath):
-        try:
-            raw = rawfile.exif_fields(filepath)
-        except (OSError, rawfile.RawError) as e:
-            print(f"Error reading {filepath}: {e}")
-            return details
-    if raw is None and piexif is not None:  # piexif is more reliable for Nikon files
-        try:
-            raw = _read_raw_exif_piexif(filepath)
-        except Exception as e:
-            debug(f"EXIF: piexif error for {filepath}: {e}, trying PIL")
+    raw = _read_exif(filepath)
     if raw is None:
-        try:
-            raw = _read_raw_exif_pil(filepath)
-        except Exception as e:
-            print(f"Error extracting EXIF from {filepath}: {e}")
-            return details
+        return details
 
     model = raw["model"]
     if model is not None:
@@ -630,6 +639,67 @@ def get_photo_details(filepath):
 
     debug(f"EXIF: {filepath}: {details}")
     return details
+
+
+# ----------------------------------------------------------------------
+# Camera and lens, for the description of a post
+# ----------------------------------------------------------------------
+
+_BRANDS = {"TTARTISAN": "TTArtisan"}      # not simply a capital letter first
+
+
+def _exif_text(value):
+    if isinstance(value, bytes):
+        value = value.split(b"\0")[0].decode("utf-8", errors="ignore")
+    return " ".join(str(value or "").replace("\0", " ").split())
+
+
+def gear_label(name, make=""):
+    """A camera or lens the way people write it: "NIKON Z50_2" -> "Nikon Z50II", "TTARTISAN 40mmF2.0Z" -> "TTArtisan 40mm f/2"."""
+    brand = make.split(" ")[0]
+    if brand and not name.upper().startswith(brand.upper()):
+        name = f"{brand} {name}"
+    first, _, rest = name.partition(" ")
+    if first.isalpha() and first.isupper() and len(first) > 3:
+        first = _BRANDS.get(first, first.capitalize())
+    name = f"{first} {rest}".strip()
+    name = re.sub(r"_([23])$", lambda m: "I" * int(m[1]), name)                      # Nikon's second and third versions
+    return re.sub(r"(?<=mm)\s*[Ff]/?(\d+(?:\.\d+)?)(-\d+(?:\.\d+)?)?(?:Z\b)?",        # (the Z after it is only the mount)
+                  lambda m: f" f/{float(m[1]):g}" + (f"-{float(m[2][1:]):g}" if m[2] else ""), name)
+
+
+def _original_exif(path):
+    """What the original of a finished photo says, for one that was saved without EXIF."""
+    stem, saved = path.stem.lower(), path.stat().st_mtime
+    for folder, extensions in ((get_edited_dir(), JPEG_EXTENSIONS), (NEF_DIR, RAW_EXTENSIONS)):
+        found = [p for p in list_files_with_ext(folder, extensions) if re.match(re.escape(p.stem.lower()) + r"(?![a-z0-9])", stem)]
+        raw = _read_exif(max(found, key=lambda p: len(p.stem))) if found else None
+        if not raw or not _exif_text(raw["model"]):
+            continue
+        try:                       # the camera reuses numbers: a photo taken later is another one
+            if datetime.strptime(_exif_text(raw["datetime"]), "%Y:%m:%d %H:%M:%S").timestamp() > saved + 86400:
+                continue
+        except (ValueError, OSError):
+            pass
+        return raw
+    return None
+
+
+def photo_gear(paths):
+    """The cameras and lenses behind finished photos, in order: {"camera": [[as recorded, as people write it]], "lens": [...]}."""
+    gear = {"camera": {}, "lens": {}}
+    for path in map(Path, paths):
+        if not path.is_file():
+            continue
+        raw = _read_exif(path)
+        if not raw or not _exif_text(raw["model"]):
+            raw = _original_exif(path) or raw or {}
+        camera, lens = _exif_text(raw.get("model")), _exif_text(raw.get("lens"))
+        if camera:
+            gear["camera"].setdefault(camera, gear_label(camera, _exif_text(raw.get("make"))))
+        if lens:
+            gear["lens"].setdefault(lens, gear_label(lens))
+    return {kind: [list(pair) for pair in names.items()] for kind, names in gear.items()}
 
 
 # ----------------------------------------------------------------------
@@ -1342,6 +1412,8 @@ SETTINGS_FILE = SETTINGS_DIR / "settings.json"
 
 DETAIL_KEYS = ["ISO", "Shutter Speed", "F-stop", "Focal Length", "Date", "Time", "Camera Model", "Location", "Show Divider"]
 MAX_RECENT_TITLES = 12
+MAX_POSTED = 30
+MAX_CAPTION_FORMATS = 20
 LANGUAGES = ("EN", "JP")
 THEMES = ("system", "light", "dark")
 ACCENTS = ("sun", "coral", "mint", "sky", "violet", "graphite")
@@ -1374,6 +1446,13 @@ def default_settings():
         "tour_done": False,      # first-run tips seen
         "print_effects": True,   # printer, scanner and developing animations
         "dev_on_white": True,    # Develop shows photos on white
+        "post_title": "",        # what is written under the next post
+        "post_text": "",
+        "post_auto": "",         # the part of post_text that came from a caption format
+        "caption_formats": [{"name": "", "text": "Shot on {camera}\n{lens}\n\n#{camera}"}],     # see ui/js/caption.js
+        "caption_format": 0,     # the one that fills itself in, -1 for none
+        "gear_names": {"NIKON Z50_2": "NikonZ50II", "TTARTISAN 40mmF2.0Z": "TTartisan 40mm f/2"},   # EXIF -> the owner's spelling
+        "posted": [],            # the latest posts, newest first: {names, at, link}
         "check_updates": True,   # ask GitHub for a new version at every start
         "update_told": "",       # the new version already pointed out once
         "window": None,
@@ -1437,6 +1516,21 @@ def normalize_settings(raw):
             if title and title not in cleaned:
                 cleaned.append(title)
         settings["recent_titles"] = cleaned[:MAX_RECENT_TITLES]
+    for key, most in (("post_title", 200), ("post_text", 2200), ("post_auto", 2200)):
+        if isinstance(raw.get(key), str):
+            settings[key] = raw[key][:most]
+    if isinstance(raw.get("caption_formats"), list):
+        settings["caption_formats"] = [{"name": str(f.get("name") or "").strip()[:60], "text": f["text"][:2200]} for f in raw["caption_formats"]
+                                       if isinstance(f, dict) and isinstance(f.get("text"), str) and f["text"].strip()][:MAX_CAPTION_FORMATS]
+    if isinstance(raw.get("caption_format"), int):
+        settings["caption_format"] = raw["caption_format"]
+    if not 0 <= settings["caption_format"] < len(settings["caption_formats"]):
+        settings["caption_format"] = -1
+    if isinstance(raw.get("gear_names"), dict):
+        settings["gear_names"] = {str(k): " ".join(v.split())[:80] for k, v in raw["gear_names"].items() if isinstance(v, str) and v.strip()}
+    if isinstance(raw.get("posted"), list):
+        settings["posted"] = [{"names": [str(n) for n in p["names"]], "at": p["at"], "link": p.get("link")} for p in raw["posted"]
+                              if isinstance(p, dict) and isinstance(p.get("names"), list) and isinstance(p.get("at"), (int, float))][:MAX_POSTED]
     if isinstance(raw.get("update_told"), str):
         settings["update_told"] = raw["update_told"][:20]
     if isinstance(raw.get("ig_name"), str):
@@ -1557,7 +1651,7 @@ def save_lineup(names, output_dir=None, posts_dir=None, label=None):
     for index, name in enumerate(names, 1):
         try:
             if Path(name).name != name:
-                raise ValueError("not a file in Exports")
+                raise ValueError("not a file in Staging")
             shutil.copy2(output_dir / name, folder / f"{index:0{digits}d}_{name}")
             copied += 1
         except (OSError, ValueError) as e:

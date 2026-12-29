@@ -18,6 +18,7 @@ Layout, from left to right: **rail** (views) | **library panel** (photo list, re
 | [models.py](../models.py) | What both models share: download on first use (after asking), ONNX Runtime on the graphics card or, failing that, the processor, and letting go of the memory after five idle minutes. |
 | [fetch.py](../fetch.py) | Downloads with a known size and SHA-256, for the models and for updates. |
 | [updates.py](../updates.py) | New versions of Aperture: reads `dist/latest.json` on GitHub, fetches the new exe and starts it in place of the running one. |
+| [instagram.py](../instagram.py) | Posts the line-up to the owner's Instagram account through Meta's official API, and keeps the keys. The photos travel through the owner's own Cloudinary account. |
 | [formats.py](../formats.py) | Print formats (postcard, instant, film, slide, postage, gallery, album): pure Pillow drawing, called by `core.render_ratio_image`. To add one, write `measure` and `paint`, register it in `FORMATS`, and add a `fmt_<name>` icon and `format_<name>` strings. Postcard (designs in `POSTCARDS`), instant and postage (`LOCATED`) also print where the photo was taken. |
 | [places.py](../places.py) | Offline nearest-town lookup for photo coordinates, so locations never leave the computer. Reads `resources/places.tsv.gz` (GeoNames, CC BY 4.0; rebuilt with [tools/build_places.py](../tools/build_places.py)). |
 | [app.py](../app.py) | pywebview entry point: local media HTTP server, the `Api` class exposed to JS, background tasks, folder/SD watchers, window events. |
@@ -25,8 +26,10 @@ Layout, from left to right: **rail** (views) | **library panel** (photo list, re
 | [ui/js/base.js](../ui/js/base.js) | Shared state `S`, the `h()`/`add()`/`fill()` DOM helpers, i18n (`t`, `tn`), constants, `call()` to Python, motion helpers (`navigate()` view transitions, `leave()`). |
 | [ui/js/controls.js](../ui/js/controls.js) | Reusable controls: segmented, section, switch/slider/nav rows, reveal and disclosure, ratio picker, dialogs, menus, toasts. |
 | [ui/js/print.js](../ui/js/print.js) | Print effects (printer on export, scanner on import, developing photos) and the live sample prints in Settings. |
-| [ui/js/lineup.js](../ui/js/lineup.js) | The line-up strip in Exports: picking, drag reordering, undo and "Save in Order". Holds file names only and never moves or deletes exports. |
-| [ui/js/post.js](../ui/js/post.js) | The Exports canvas: the line-up as an Instagram-style carousel with push transitions and swiping. |
+| [ui/js/lineup.js](../ui/js/lineup.js) | The line-up strip in Staging: picking, drag reordering, undo and "Save in Order". Holds file names only and never moves or deletes photos. |
+| [ui/js/post.js](../ui/js/post.js) | The Staging canvas: the line-up as an Instagram-style carousel with push transitions and swiping, with the title and description below. |
+| [ui/js/caption.js](../ui/js/caption.js) | Caption formats: text that writes itself into the description, with the camera and lens from the photos (`core.photo_gear`). |
+| [ui/js/publish.js](../ui/js/publish.js) | Upload: the title and description, connecting Instagram, and posting by hand without a connection. State is in `POST`. |
 | [ui/js/library.js](../ui/js/library.js) | Rail, library panel (tiles, selection, filter, zoom, resizer), list loading and deletion. |
 | [ui/js/picker.js](../ui/js/picker.js) | The gallery window (`openPicker`): choose photos out of a long list, grouped by day. To Do uses it. |
 | [ui/js/canvas.js](../ui/js/canvas.js) | Toolbar, the canvas stage (morphing frame, cross-fade, compare), live preview, empty-state guides, full-screen viewer. |
@@ -35,7 +38,7 @@ Layout, from left to right: **rail** (views) | **library panel** (photo list, re
 | [ui/js/develop.js](../ui/js/develop.js) | The Develop view: canvas with zoom, crop and white-balance tools, grouped sliders, colour mixer and colour wheel, curve, histogram with clipping warnings, presets, undo, copy/paste and export. State is in `D`. |
 | [ui/js/ai.js](../ui/js/ai.js) | Asking for and following a model's download (`haveModel`), and AI Denoise: fetching the clean pixels and its controls. |
 | [ui/js/masks.js](../ui/js/masks.js) | Masks in Develop: finding the subject, gradient handles, the brush, and their panel. |
-| [ui/js/inspector.js](../ui/js/inspector.js) | Frame / Stitch / Info inspectors and the Exports details panel, plus the map sheet. |
+| [ui/js/inspector.js](../ui/js/inspector.js) | Frame / Stitch / Info inspectors and the Staging panel (post and photo details), plus the map sheet. |
 | [ui/js/updates.js](../ui/js/updates.js) | The check for a new version at every start, and the Updates section in Settings. State is in `U`. |
 | [ui/js/pages.js](../ui/js/pages.js) | Full-width pages (Welcome, Import, Settings) and the first-run tour. |
 | [ui/js/main.js](../ui/js/main.js) | Boot, theme and layout, view/mode switching, Python event handlers, keyboard shortcuts, drag and drop. |
@@ -50,13 +53,15 @@ Layout, from left to right: **rail** (views) | **library panel** (photo list, re
 
 The AI models are in `models` and the subjects found for masks are in `subjects`, both beside `settings.json`. They can be deleted: the app gets them again when needed.
 
+The keys for Instagram and Cloudinary are in `instagram.dat` beside `settings.json`, encrypted by Windows for this user (DPAPI). They never go to the page, into `settings.json` or into the log.
+
 Settings live in `%USERPROFILE%/AppData/Local/Aperture/settings.json` (`core.load_settings` / `core.save_settings`, normalized by `core.normalize_settings`). Imported stamp fonts (TTF/OTF) go in the `fonts` folder beside it; resolve any stamp font with `core.font_path()`.
 
 ## How Python and JS talk
 - JS calls Python through `window.pywebview.api.<method>()` (wrapped as `call()` in `ui/js/base.js`). Every public method of `Api` is exposed, so keep helpers and attributes private (leading underscore).
-- Python pushes events to JS with `Api._emit(name, payload)`, which calls `window.Aperture.onEvent`. Events: `task` (export/import progress and completion), `folders` (a watched folder changed), `sd` (card inserted/removed), `dropped` (files dropped on the window), `model` (progress of an AI model's download), `denoise` (progress of AI Denoise on the photo on screen), `update` (progress of a new version's download).
+- Python pushes events to JS with `Api._emit(name, payload)`, which calls `window.Aperture.onEvent`. Events: `task` (progress and completion of printing, importing and posting: kinds `export`, `import`, `publish`), `folders` (a watched folder changed), `sd` (card inserted/removed), `dropped` (files dropped on the window), `model` (progress of an AI model's download), `denoise` (progress of AI Denoise on the photo on screen), `update` (progress of a new version's download).
 - Images reach the page as URLs on the local `MediaServer` (`/thumb`, `/view`, `/preview`, `/raw`, `/subject`), never as base64. Develop posts pixels back the same way: `/drawn` (a list thumbnail), `/developed` (a full-size export) and `/subject` (a small copy to find the subject in).
-- Long work (export, import) runs through `Api._run_task` on a worker thread; only one task runs at a time and it can be cancelled.
+- Long work (export, import, posting) runs through `Api._run_task` on a worker thread; only one task runs at a time and it can be cancelled.
 
 ## Critical Patterns
 - Use `core.resource_path()` for bundled files so paths work both in dev and in the PyInstaller bundle (`sys._MEIPASS`).
@@ -101,6 +106,17 @@ Camera JPEGs (~20 MP, 6-7 MB) cost about 70 ms just to entropy-decode, even at r
 - An export takes about 2 s per photo. The next photo decodes while the current one is saved, and pixels are uploaded as a `Blob`, which is twice as fast as a typed array.
 - Put images into the page after `img.decode()`, inserting the decoded element itself, so large images don't stall the frame that paints them.
 
+## Posting to Instagram
+- Instagram's API takes no files. It fetches each photo from a public https address, so `instagram.publish` puts them into the owner's Cloudinary account and always deletes them there, also after a failure or when stopped.
+- `_release` is the step that makes a post public. Never repeat it when the answer is unclear: `_release` asks what became of the post instead, because a second try could post twice.
+- The API wants JPEG of at most 8 MB, shapes from 4:5 to 1.91:1, a caption of at most 2,200 characters, and a professional account. In a carousel, every photo is cut to the shape of the first. `SHAPES` in `instagram.py` and `POST_RATIOS` in `post.js` must match, so that the preview shows what is posted.
+- There is one text per post: the title is its first line.
+- A caption format (`caption_formats` in the settings, the chosen one in `caption_format`) may contain `{camera}`, `{lens}`, `#{camera}` and `#{lens}`. What it wrote is kept word for word in `POST.auto`. Only that part is ever replaced; text the user typed, edited or deleted is never touched.
+- `gear_names` maps a camera or lens as the EXIF has it (`NIKON Z50_2`) to the owner's spelling (`NikonZ50II`). Without an entry, `core.gear_label` writes it the usual way. Finished photos from older versions have no EXIF: `core.photo_gear` then reads the original with the same number.
+- Meta's app dashboard (`PAGES["meta"]`) answers "Page Not Found" to anyone who isn't signed in and registered as a developer, so the connect window sends people to the registration first.
+- There are two kinds of access token (`login` in the keys, `HOSTS`): "Unified login" (`graph.facebook.com`, for apps made since autumn 2026, no expiry by default) and "Instagram login" (`graph.instagram.com`, 60 days; `instagram.renew` extends it at a start of the app, at most once a week). `connect` finds out which one it has.
+- Never test against a real account: every post is public at once. `HOSTS`, `CLOUDINARY` and `DELIVERY` can point at a local stand-in.
+
 ## Running and building
 ```powershell
 pip install pywebview pillow piexif geocoder
@@ -123,6 +139,8 @@ Every version from 6.5 on updates itself, so what is pushed to `main` reaches th
 ## Conventions
 - Single `main` branch; commit directly to it.
 - Every new UI string goes in both locale files.
+- The UI never says "export". RAW photos are **developed** (Develop), edited photos are **printed** or **stitched** (Edited), and finished photos are **uploaded** (Staging). In the code, Staging is still `exports` and its folder is still `Edited/Bordered`.
+- Toolbar buttons keep their size (`flex: none`). When a bar gets narrow, the title is cut first, then texts in a `.txt` span disappear and only the icon stays, so give those buttons a `title`. The library panel gives way before the photo does (`--panel-w-fit`). Check new buttons in both languages at the smallest window, 980 x 660.
 - Change colours through the CSS variables in `styles.css` (`--accent` and friends), not inline. Accents are chosen in Settings (`sun`, `coral`, `mint`, `sky`, `violet`, `graphite`; see `core.ACCENTS`).
 - Motion: animate only `transform`/`opacity` (and the canvas frame's size), keep durations at or under `--t3` (280ms), ease out, and don't animate repeated keyboard actions. `prefers-reduced-motion` turns motion off globally. The print effects in `print.js` are the one exception to the duration limit: they are decoration, must never block input or work, and stop as soon as the canvas changes (`cancelPrint()`).
 - Sliders show their effect while dragging: pass `onScrub` to `sliderRow` and call `scrubSetting()`, which renders with unsaved values; `onCommit` saves on release.

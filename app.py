@@ -27,13 +27,14 @@ from webview.dom import DOMEventHandler
 
 import core
 import denoise
+import instagram
 import raw as rawfile
 import subject
 import updates
 from models import ModelError
 
 APP_NAME = "Aperture"
-APP_VERSION = "6.6"
+APP_VERSION = "6.7"
 
 UI_DIR = Path(core.resource_path("ui"))
 LOCALES_DIR = Path(core.resource_path("locales"))
@@ -545,6 +546,7 @@ class Api:
             "token": self._server.token,
             "busy": self._task,
             "dropped": self._dropped,
+            "instagram": instagram.account(),
         }
 
     def update_settings(self, patch):
@@ -555,7 +557,7 @@ class Api:
             for key, value in patch.items():
                 if key == "selected_details" and isinstance(value, dict):
                     merged["selected_details"] = {**merged["selected_details"], **value}
-                elif key not in ("root_dir", "window", "lineup"):
+                elif key not in ("root_dir", "window", "lineup", "posted"):
                     merged[key] = value
             window = merged.get("window")
             self._settings = core.normalize_settings(merged)
@@ -648,6 +650,48 @@ class Api:
     def save_lineup(self, names):
         folder, count, failures = core.save_lineup([str(n) for n in names or []])
         return {"folder": str(folder), "count": count, "failures": failures}
+
+    def photo_gear(self, names):
+        """The cameras and lenses behind these finished photos, for the description of a post."""
+        return core.photo_gear([core.OUTPUT_DIR / name for name in names or [] if Path(name).name == name] if core.APP_ROOT_DIR else [])
+
+    def instagram(self, action="state", values=None):
+        """The account posts go to. action: "state", "connect" (values: token, cloud, key, secret), "disconnect" or "open" (values:
+        a name from instagram.PAGES, or the address of a post)."""
+        if action == "connect":
+            try:
+                return {"account": instagram.connect(**{name: (values or {}).get(name) for name in ("token", "cloud", "key", "secret")})}
+            except (instagram.PostError, OSError) as e:
+                return {"error": str(e)}
+        if action == "disconnect":
+            instagram.disconnect()
+        elif action == "open":
+            page = instagram.PAGES.get(values) or (values if str(values).startswith("https://www.instagram.com/") else None)
+            if page:
+                open_in_shell(page)
+        return {"account": instagram.account()}
+
+    def publish(self, names, caption=""):
+        """Post finished photos to Instagram, in this order. Progress and result follow as "task" events."""
+        files = [core.OUTPUT_DIR / name for name in names or [] if Path(name).name == name] if core.APP_ROOT_DIR else []
+        if not files or len(files) != len(names):
+            return {"error": "no_files"}
+
+        def work(report):
+            try:
+                result = instagram.publish(files, str(caption), report, self._cancel.is_set)
+            except instagram.Stopped:
+                return {"stopped": True}
+            except instagram.PostError as e:
+                if e.reconnect:
+                    instagram.expire()
+                return {"failed": str(e), "reconnect": e.reconnect}
+            with self._settings_lock:
+                self._settings["posted"] = [{"names": list(names), "at": time.time(), "link": result["link"]}, *self._settings["posted"]][:core.MAX_POSTED]
+                self._save()
+                posted = self._settings["posted"]
+            return {**result, "names": list(names), "caption": caption, "posted": posted}
+        return self._run_task("publish", work)
 
     def counts(self):
         if core.APP_ROOT_DIR is None:
@@ -1128,7 +1172,7 @@ class Api:
     def _on_closing(self):
         if self._task is not None and not ask_yes_no(
                 self._hwnd, "Quit Aperture?",
-                "A task is still running (exporting or importing photos).\n"
+                "Photos are still being saved, imported or posted.\n"
                 "Quitting now may leave it unfinished.\n\nQuit anyway?"):
             return False
         with self._settings_lock:
@@ -1165,6 +1209,14 @@ def watch_folders(api, stop):
             seen[name] = signature
         if changed:
             api._emit("folders", {"changed": changed})
+
+
+def renew_instagram():
+    """Keeps the account connected: its access token runs out 60 days after it was last renewed."""
+    try:
+        instagram.renew()
+    except Exception as e:                       # offline: there are weeks left to try again
+        core.debug(f"Instagram token: {e}")
 
 
 def watch_sd_card(api, stop):
@@ -1252,6 +1304,7 @@ def main():
         threading.Thread(target=server.prune_thumb_cache, daemon=True, name="prune-thumbs").start()
         threading.Thread(target=watch_folders, args=(api, stop), daemon=True, name="watch-folders").start()
         threading.Thread(target=watch_sd_card, args=(api, stop), daemon=True, name="watch-sd").start()
+        threading.Thread(target=renew_instagram, daemon=True, name="renew-instagram").start()
 
     icon_path = Path(core.resource_path("icon.ico"))
     webview.start(start_watchers, debug=os.environ.get("APERTURE_DEVTOOLS") == "1",

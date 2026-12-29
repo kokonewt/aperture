@@ -354,7 +354,7 @@ function renderDevCaption() {
       h('button', { class: 'btn icon', title: `${t('next')} (])`, onClick: () => stepCurrent(1) }, icon('chevronRight'))));
   }
   parts.push(h('button', { class: 'btn ghost icon flag-btn' + (cur.flagged ? ' on' : ''), title: `${t(cur.flagged ? 'unflag' : 'flag')} (P)`, onClick: () => flagSelected() }, icon('flag')), h('span', { class: 'file' }, cur.name));
-  const hold = h('button', { class: 'btn ghost', title: t('dev_before_tip') }, icon('compare'), t('dev_before'));
+  const hold = h('button', { class: 'btn ghost', title: t('dev_before_tip') }, icon('compare'), h('span', { class: 'txt' }, t('dev_before')));
   hold.addEventListener('pointerdown', () => setBefore(true));
   for (const end of ['pointerup', 'pointerleave', 'pointercancel']) hold.addEventListener(end, () => setBefore(false));
   D.zoomLabel = h('span', null, D.zoom && D.view ? `${Math.round(100 / D.view.step)}%` : t('dev_fit'));
@@ -1073,7 +1073,7 @@ function developActions() {
     tool('copy', `${t('dev_copy')} (Ctrl+C)`, ready, copyEdits),
     tool('paste', `${tn('dev_paste_n', n)} (Ctrl+V)`, ready && D.clip, pasteEdits),
     h('button', { class: 'btn danger', title: `${t('move_to_bin')} (Delete)`, onClick: () => deleteItems('develop', selectedItems().map(i => i.path)) }, icon('trash'), n > 1 ? String(n) : null),
-    h('button', { id: 'export-btn', class: 'btn primary', disabled: !!S.task, title: `${t('dev_export_tip')} (Ctrl+Enter)`, onClick: () => exportDeveloped() }, h('span', { class: 'lbl' }, icon('share'), tn('export_n', n))),
+    h('button', { id: 'export-btn', class: 'btn primary', disabled: !!S.task, title: `${t('dev_export_tip')} (Ctrl+Enter)`, onClick: () => exportDeveloped() }, h('span', { class: 'lbl' }, icon('share'), t('develop_n', { n }))),
   ];
 }
 

@@ -1,14 +1,18 @@
 {
-  "version": "6.6",
-  "url": "https://raw.githubusercontent.com/kokonewt/aperture/main/dist/ApertureV6.6.exe",
-  "size": 70370678,
-  "sha256": "a8a5f2d624579d11361bdf1ef5b2005afe5b07b64faf457d6aed5c21d20e99d6",
+  "version": "6.7",
+  "url": "https://raw.githubusercontent.com/kokonewt/aperture/main/dist/ApertureV6.7.exe",
+  "size": 70406956,
+  "sha256": "a3ca32d9d00f516c7cec4328ead97271250aeac0342511e241ff36595379101d",
   "notes": {
     "en": [
-      "The highlight in the left bar no longer jumps when you check for updates or the bar refreshes."
+      "Exports is now Staging, and Upload posts your line-up to Instagram with a title and description. Connect your account there once.",
+      "The description fills itself in with your camera and lens, in a format you can change.",
+      "Buttons now say what they do: Develop, Print, Stitch and Upload. They no longer spill over in small windows."
     ],
     "jp": [
-      "アップデートの確認時や左側のバーの更新時に、選択中のタブのハイライトが動いてしまう問題を修正しました。"
+      "「書き出し」が「投稿準備」になりました。並べた写真を、タイトルと説明を付けてそのままInstagramに投稿できます。最初に一度だけアカウントの連携が必要です。",
+      "説明には使用したカメラとレンズが自動で入ります。フォーマットは変更できます。",
+      "ボタンの表記を「現像」「プリント」「結合」「投稿」に分け、小さいウィンドウでもはみ出さないようにしました。"
     ]
   }
 }

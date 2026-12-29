@@ -179,7 +179,7 @@ def exif_fields(path):
     nef = Nef(path)
     root, exif, gps = nef.exif["0th"], nef.exif["Exif"], nef.exif["GPS"]
     return {
-        "model": root.get(0x0110), "keywords": None, "iso": nef.iso, "exposure": exif.get(0x829A), "fnumber": exif.get(0x829D),
+        "make": root.get(0x010F), "model": root.get(0x0110), "lens": exif.get(0xA434), "keywords": None, "iso": nef.iso, "exposure": exif.get(0x829A), "fnumber": exif.get(0x829D),
         "focal": exif.get(0x920A), "datetime": exif.get(0x9003), "lat": gps.get(2), "lat_ref": gps.get(1),
         "lon": gps.get(4), "lon_ref": gps.get(3), "alt": gps.get(6), "alt_ref": gps.get(5),
     }

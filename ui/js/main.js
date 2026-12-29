@@ -6,6 +6,8 @@ async function boot() {
   S.settings = b.settings; S.paths = b.paths; S.fonts = b.fonts; S.ratios = b.ratios; S.formats = b.formats;
   S.lineup = b.settings.lineup || [];
   S.token = b.token;
+  S.instagram = b.instagram;
+  Object.assign(POST, { title: b.settings.post_title, text: b.settings.post_text, auto: b.settings.post_auto });
   S.detailKeys = b.detail_keys; S.postcards = b.postcards; S.version = b.version; S.presets = b.presets;
   if (b.busy) S.task = { kind: b.busy, fraction: 0, done: 0, total: 0, name: '' };
   if (b.dropped && b.dropped.length) S.view = 'dropped';
@@ -80,6 +82,7 @@ function applyLayout() {
 function renderAll() {
   tiles.clear();          // cached tiles and controls hold translated text
   D.panel = null;
+  S.ui.postPanel = null;
   S.ui.modeSeg = null;    // so the mode switch is rebuilt with current labels
   document.querySelectorAll('[data-i18n]').forEach(el => { el.textContent = t(el.dataset.i18n); });
   applyLayout();
@@ -191,23 +194,25 @@ const handlers = {
       S.task = { ...(S.task || {}), kind: p.kind, done: p.done, total: p.total, name: p.name, fraction: p.fraction, photo: p.photo || (S.task || {}).photo };
       if (p.sheet) queueSheet(p.sheet);
       if (p.kind === 'export') { if (S.ui.exportBtn && S.ui.exportBtn.isConnected) updateExportProgress(); else if (isWorkView()) renderToolbar(); }
+      if (p.kind === 'publish') { if (S.ui.exportBtn && S.ui.exportBtn.isConnected) updateExportProgress(); else renderToolbar(); }
       if (p.kind === 'import' && S.view === 'import') {
         if (S.ui.importLive && S.ui.importLive.root.isConnected) importProgress(); else renderCanvas();
       }
       return;
     }
-    const kind = p.kind;
+    const kind = p.kind, stitched = kind === 'export' && S.ui.stitching;
     S.task = null;
     S.ui.importLive = null;
-    if (p.error) {
+    if (kind === 'publish') uploadDone(p);
+    else if (p.error) {
       finishPrint(false);
-      confirmDialog({ title: kind === 'import' ? t('import_failed') : t('export_failed'), message: p.error, cancel: null });
+      confirmDialog({ title: kind === 'import' ? t('import_failed') : t(stitched ? 'stitch_failed' : 'export_failed'), message: p.error, cancel: null });
     } else if (kind === 'export') {
       const r = p.result || {};
       const n = r.outputs.length;
       for (const path of r.outputs) S.fresh.add(path);
       finishPrint(n > 0).then(() => {
-        if (n) toast(tn('exported_n', n), { action: { label: t('view'), fn: () => showAndSelect('exports', r.outputs) } });
+        if (n) toast(stitched ? t('stitched') : tn('exported_n', n), { action: { label: t('view'), fn: () => showAndSelect('exports', r.outputs) } });
         if (r.failures.length) confirmDialog({ title: tn('n_failed', r.failures.length), message: r.failures.slice(0, 8).join('\n'), cancel: null });
       });
       reload(['exports']);
@@ -218,7 +223,7 @@ const handlers = {
       if (r.failures.length) confirmDialog({ title: tn('n_failed', r.failures.length), message: r.failures.slice(0, 8).join('\n'), cancel: null });
       refreshSd(false).then(() => reload(['develop']));
     }
-    if (isWorkView() || S.view === 'develop') renderToolbar();
+    if (isLibView()) renderToolbar();
     if (S.view === 'import') renderCanvas();
   },
   folders(p) {
@@ -269,7 +274,7 @@ function bindGlobalEvents() {
     }
     if (ctrl && ['1', '2', '3'].includes(e.key)) { e.preventDefault(); setMode(MODES[Number(e.key) - 1]); return; }
     if (ctrl && e.shiftKey && key === 'e') { e.preventDefault(); if (S.view === 'develop') exportFlagged(); return; }
-    if (ctrl && e.key === 'Enter') { e.preventDefault(); if (S.view === 'exports') saveLineup(); else if (S.view === 'develop') exportDeveloped(); else runExport(); return; }
+    if (ctrl && e.key === 'Enter') { e.preventDefault(); if (S.view === 'exports') uploadPost(); else if (S.view === 'develop') exportDeveloped(); else runExport(); return; }
     if (ctrl && key === 's') { e.preventDefault(); saveInfo(); return; }
     if (ctrl && e.key === ',') { e.preventDefault(); setView('settings'); return; }
     if (ctrl && key === 'b') { e.preventDefault(); if (isLibView()) togglePanel(); return; }

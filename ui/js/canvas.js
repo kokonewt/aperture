@@ -60,17 +60,15 @@ function toolbarActions() {
   }
   if (isWorkView()) return exportButton();
   if (S.view === 'develop') return developActions();
-  const count = S.view === 'exports' ? lineupItems().length : 0;
-  const save = count ? h('button', { id: 'save-lineup', class: 'btn primary', disabled: !!S.ui.savingLineup, title: `${t('lineup_save_tip')} (Ctrl+Enter)`, onClick: saveLineup },
-    h('span', { class: 'lbl' }, icon('download'), t('lineup_save'))) : null;
-  if (!sel.length) return [save];
+  const upload = S.view === 'exports' ? uploadActions() : [];
+  if (!sel.length) return upload;
   const cur = currentItem();
   return [
     h('button', { class: 'btn ghost icon', title: `${t('quick_look')} (Space)`, onClick: () => openViewer(S.view, cur.path) }, icon('eye')),
     h('button', { class: 'btn ghost icon', title: t('show_in_folder'), onClick: () => call('reveal', cur.path) }, icon('folder')),
     h('button', { class: 'btn danger', title: `${t('move_to_bin')} (Delete)`, onClick: () => deleteItems(S.view, sel.map(i => i.path)) },
       icon('trash'), sel.length > 1 ? String(sel.length) : null),
-    save,
+    ...upload,
   ];
 }
 
@@ -82,13 +80,13 @@ function exportButton() {
   const btn = h('button', { id: 'export-btn', class: 'btn primary', disabled: !ok || !!S.task, onClick: runExport, title: 'Ctrl+Enter' });
   S.ui.exportBtn = null;
   let label;
-  if (kind === 'stitch') label = ok ? tn('stitch_n', n) : t('stitch_pick_two');
-  else label = ok ? tn('export_n', n) : t('export');
+  if (kind === 'stitch') label = ok ? t('stitch_n', { n }) : t('stitch_pick_two');
+  else label = ok ? t('print_n', { n }) : t('print');
   btn.append(h('span', { class: 'lbl' }, icon(kind === 'stitch' ? 'stitch' : 'share'), label));
   return [btn];
 }
 
-/** The export button while it works: a progress bar, and a way to stop when there is more than one photo. */
+/** The main button (Develop, Print, Stitch or Upload) while it works: a progress bar, and a way to stop when there is more than one photo. */
 function exportProgressButton(cancel) {
   const btn = h('button', { id: 'export-btn', class: 'btn primary working' }, h('div', { class: 'progress-fill' }), h('span', { class: 'lbl' }));
   S.ui.exportBtn = btn;
@@ -98,12 +96,12 @@ function exportProgressButton(cancel) {
 
 function updateExportProgress() {
   const btn = S.ui.exportBtn;
-  if (!btn || !btn.isConnected || !S.task) return;
+  if (!btn || !S.task) return;
   const pct = Math.round((S.task.fraction || 0) * 100);
   btn.style.setProperty('--p', pct + '%');
-  btn.querySelector('.lbl').textContent = S.task.total > 1
-    ? t('exporting_count', { done: Math.min(S.task.done + 1, S.task.total), total: S.task.total })
-    : t('exporting');
+  const { kind, done, total } = S.task, word = kind === 'export' && S.ui.stitching ? 'stitching' : { develop: 'developing', publish: 'uploading' }[kind] || 'printing';
+  btn.querySelector('.lbl').textContent = kind === 'publish' && total && done >= total ? t('posting')      // all photos are there: only the post itself is missing
+    : total > 1 ? t(word + '_count', { done: Math.min(done + 1, total), total }) : t(word);
 }
 
 async function runExport() {
@@ -112,12 +110,13 @@ async function runExport() {
   const kind = S.mode === 'stitch' ? 'stitch' : 'frame';
   const paths = kind === 'stitch' ? [...S.stitchOrder] : selectedItems().map(i => i.path);
   if (!paths.length || (kind === 'stitch' && paths.length < 2)) return;
+  S.ui.stitching = kind === 'stitch';          // before the call: the first progress event can be faster than its answer
   const res = await call('export', kind, paths, S.settings.stamped ? S.title : '');
   if (!res) return;
   if (res.busy) { toast(t('busy'), { kind: 'info' }); return; }
   if (res.error) { toast(t('error_' + res.error), { kind: 'error' }); return; }
   if (res.recent_titles) S.settings.recent_titles = res.recent_titles;
-  S.task = { kind: 'export', sub: kind, done: 0, total: kind === 'stitch' ? 1 : paths.length, fraction: 0, name: '' };
+  S.task = { kind: 'export', done: 0, total: kind === 'stitch' ? 1 : paths.length, fraction: 0, name: '' };
   renderToolbar();
   const st = S.ui.stage;
   startPrint(S.task.total, st && st.img && st.key === previewKey(kind, kind === 'stitch' ? paths : [(currentItem() || {}).path]) ? st.img.src : null);
@@ -335,7 +334,7 @@ function renderCaption() {
   st.fileEl = h('span', { class: 'file' });
   parts.push(st.fileEl);
   if (isWorkView() && S.mode === 'frame') {
-    const cmp = h('button', { class: 'btn ghost', title: t('compare_tip') }, icon('compare'), t('compare'));
+    const cmp = h('button', { class: 'btn ghost', title: t('compare_tip') }, icon('compare'), h('span', { class: 'txt' }, t('compare')));
     const on = () => { loadOriginal(st); st.root.classList.add('comparing'); };
     const off = () => st.root.classList.remove('comparing');
     cmp.addEventListener('pointerdown', on);

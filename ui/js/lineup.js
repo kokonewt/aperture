@@ -1,5 +1,5 @@
 'use strict';
-/* The line-up (Exports): photos picked for posting, in order. The library panel is what's on offer;
+/* The line-up (Staging): photos picked for posting, in order. The library panel is what's on offer;
    this strip is what you took. Nothing here moves or deletes files: S.lineup is a list of file names,
    saved by Python, and "Save in Order" makes numbered copies. */
 
@@ -86,10 +86,8 @@ async function saveLineup() {
   const names = lineupItems().map(i => i.name);
   if (!names.length || S.ui.savingLineup) return;
   S.ui.savingLineup = true;
-  renderToolbar();
   const res = await call('save_lineup', names);
   S.ui.savingLineup = false;
-  renderToolbar();
   if (!res) return;
   if (res.count) toast(tn('lineup_saved', res.count), { action: { label: t('open_folder'), fn: () => call('open_file', res.folder) } });
   if (res.failures.length) confirmDialog({ title: tn('n_failed', res.failures.length), message: res.failures.slice(0, 8).join('\n'), cancel: null });
@@ -108,7 +106,7 @@ function renderLineup() {
     track.addEventListener('wheel', e => { if (!e.deltaX) { track.scrollLeft += e.deltaY; e.preventDefault(); } }, { passive: false });
     root.replaceChildren(h('div', { class: 'lineup-head' }), track);
   }
-  if (S.meta.exports) paintLineup(lineupItems());
+  if (S.meta.exports) { paintLineup(lineupItems()); fillCaption(); }
 }
 
 function paintLineup(items, held = null) {
@@ -151,12 +149,14 @@ function renderLineupHead(count = lineupItems().length) {
   const ratios = [...lineupEls.values()].map(el => el._img.naturalWidth / el._img.naturalHeight).filter(Number.isFinite);
   const mixed = ratios.length > 1 && Math.max(...ratios) / Math.min(...ratios) > 1.02;
   const note = count > LINEUP_MAX ? t('lineup_too_many', { max: LINEUP_MAX }) : mixed ? t('lineup_mixed') : '';
+  const txt = key => h('span', { class: 'txt' }, t(key));      // left out when the strip is narrow
   fill(head,
     h('span', { class: 'lineup-title' }, t('lineup'), count ? h('span', { class: 'count' }, count) : null),
     h('span', { class: 'lineup-note', title: note }, note),
-    count ? h('button', { class: 'btn ghost', title: t('lineup_preview_tip'), onClick: () => { const all = lineupItems(); openViewer('exports', all[0].path, all); } }, icon('eye'), t('preview')) : null,
-    h('button', { class: 'btn ghost', disabled: !lineupUndo.length, title: 'Ctrl+Z', onClick: () => undoLineup() }, icon('undo'), t('undo')),
-    count ? h('button', { class: 'btn ghost', onClick: () => setLineup([]) }, t('lineup_clear')) : null);
+    count ? h('button', { class: 'btn ghost', title: t('lineup_preview_tip'), onClick: () => { const all = lineupItems(); openViewer('exports', all[0].path, all); } }, icon('eye'), txt('preview')) : null,
+    h('button', { class: 'btn ghost', disabled: !lineupUndo.length, title: `${t('undo')} (Ctrl+Z)`, onClick: () => undoLineup() }, icon('undo'), txt('undo')),
+    count ? h('button', { class: 'btn ghost', title: t('lineup_clear'), onClick: () => setLineup([]) }, icon('x'), txt('lineup_clear')) : null,
+    count ? h('button', { class: 'btn ghost', id: 'save-lineup', title: t('lineup_save_tip'), onClick: saveLineup }, icon('download'), txt('lineup_save')) : null);
 }
 
 function makeLineupItem(item) {
