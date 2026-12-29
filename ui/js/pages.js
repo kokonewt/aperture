@@ -129,6 +129,8 @@ function renderSettings() {
     h('h1', { class: 'page-title' }, t('nav_settings')),
     h('div', { class: 'page-sub' }, `Aperture ${S.version}`),
 
+    section(t('set_updates'), updateCard()),
+
     section(t('set_library'), h('div', { class: 'card' },
       h('div', { class: 'row' }, h('div', { class: 'row-icon', style: { background: 'var(--info)' } }, icon('folder')),
         h('span', { class: 'label' }, t('photo_folder'), h('span', { class: 'sub', title: S.paths.root || '' }, S.paths.root || t('not_set'))),

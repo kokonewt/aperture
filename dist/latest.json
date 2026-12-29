@@ -1,0 +1,14 @@
+{
+  "version": "6.5",
+  "url": "https://raw.githubusercontent.com/kokonewt/aperture/main/dist/ApertureV6.5.exe",
+  "size": 70372887,
+  "sha256": "c58ab497dd3695f3eb3e851a499268d550c722a8feac73d79aa0178e9afb379a",
+  "notes": {
+    "en": [
+      "Aperture finds new versions on GitHub by itself and installs them with one click, in Settings."
+    ],
+    "jp": [
+      "新しいバージョンをGitHubで自動的に見つけ、「設定」からワンクリックでインストールできるようになりました。"
+    ]
+  }
+}

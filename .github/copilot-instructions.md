@@ -15,7 +15,9 @@ Layout, from left to right: **rail** (views) | **library panel** (photo list, re
 | [raw.py](../raw.py) | RAW files: reads the NEF header, decodes to linear 16-bit camera values (`load_half` for the preview, `load_full` for 100% and export), Nikon's lens-correction data, and the edits (`normalize_edits`, saved beside the photo). No look or colour work happens here. |
 | [subject.py](../subject.py) | Finds the subject of a photo for masks, with BiRefNet (MIT, 490 MB). |
 | [denoise.py](../denoise.py) | AI Denoise: takes the noise out of the sensor data, before demosaicing, with Okeinla (GPL-3.0, 117 MB). Returns full-size pixels in the layout of `raw.load_full`. |
-| [models.py](../models.py) | What both models share: download on first use (after asking; size and SHA-256 are checked), ONNX Runtime on the graphics card or, failing that, the processor, and letting go of the memory after five idle minutes. |
+| [models.py](../models.py) | What both models share: download on first use (after asking), ONNX Runtime on the graphics card or, failing that, the processor, and letting go of the memory after five idle minutes. |
+| [fetch.py](../fetch.py) | Downloads with a known size and SHA-256, for the models and for updates. |
+| [updates.py](../updates.py) | New versions of Aperture: reads `dist/latest.json` on GitHub, fetches the new exe and starts it in place of the running one. |
 | [formats.py](../formats.py) | Print formats (postcard, instant, film, slide, postage, gallery, album): pure Pillow drawing, called by `core.render_ratio_image`. To add one, write `measure` and `paint`, register it in `FORMATS`, and add a `fmt_<name>` icon and `format_<name>` strings. Postcard (designs in `POSTCARDS`), instant and postage (`LOCATED`) also print where the photo was taken. |
 | [places.py](../places.py) | Offline nearest-town lookup for photo coordinates, so locations never leave the computer. Reads `resources/places.tsv.gz` (GeoNames, CC BY 4.0; rebuilt with [tools/build_places.py](../tools/build_places.py)). |
 | [app.py](../app.py) | pywebview entry point: local media HTTP server, the `Api` class exposed to JS, background tasks, folder/SD watchers, window events. |
@@ -34,6 +36,7 @@ Layout, from left to right: **rail** (views) | **library panel** (photo list, re
 | [ui/js/ai.js](../ui/js/ai.js) | Asking for and following a model's download (`haveModel`), and AI Denoise: fetching the clean pixels and its controls. |
 | [ui/js/masks.js](../ui/js/masks.js) | Masks in Develop: finding the subject, gradient handles, the brush, and their panel. |
 | [ui/js/inspector.js](../ui/js/inspector.js) | Frame / Stitch / Info inspectors and the Exports details panel, plus the map sheet. |
+| [ui/js/updates.js](../ui/js/updates.js) | The check for a new version at every start, and the Updates section in Settings. State is in `U`. |
 | [ui/js/pages.js](../ui/js/pages.js) | Full-width pages (Welcome, Import, Settings) and the first-run tour. |
 | [ui/js/main.js](../ui/js/main.js) | Boot, theme and layout, view/mode switching, Python event handlers, keyboard shortcuts, drag and drop. |
 | [ui/styles.css](../ui/styles.css) | Flat design system: surface tokens (`--bg`, `--panel`, `--raised*`, `--text*`), accent tokens set by `data-accent`, motion tokens (`--ease-out`, `--t1..3`). |
@@ -51,7 +54,7 @@ Settings live in `%USERPROFILE%/AppData/Local/Aperture/settings.json` (`core.loa
 
 ## How Python and JS talk
 - JS calls Python through `window.pywebview.api.<method>()` (wrapped as `call()` in `ui/js/base.js`). Every public method of `Api` is exposed, so keep helpers and attributes private (leading underscore).
-- Python pushes events to JS with `Api._emit(name, payload)`, which calls `window.Aperture.onEvent`. Events: `task` (export/import progress and completion), `folders` (a watched folder changed), `sd` (card inserted/removed), `dropped` (files dropped on the window), `model` (progress of an AI model's download), `denoise` (progress of AI Denoise on the photo on screen).
+- Python pushes events to JS with `Api._emit(name, payload)`, which calls `window.Aperture.onEvent`. Events: `task` (export/import progress and completion), `folders` (a watched folder changed), `sd` (card inserted/removed), `dropped` (files dropped on the window), `model` (progress of an AI model's download), `denoise` (progress of AI Denoise on the photo on screen), `update` (progress of a new version's download).
 - Images reach the page as URLs on the local `MediaServer` (`/thumb`, `/view`, `/preview`, `/raw`, `/subject`), never as base64. Develop posts pixels back the same way: `/drawn` (a list thumbnail), `/developed` (a full-size export) and `/subject` (a small copy to find the subject in).
 - Long work (export, import) runs through `Api._run_task` on a worker thread; only one task runs at a time and it can be cancelled.
 
@@ -85,7 +88,7 @@ Settings live in `%USERPROFILE%/AppData/Local/Aperture/settings.json` (`core.loa
 - Presets hold a look without crop, in `presets.json` beside `settings.json` (older versions drop settings they don't know). Applying one merges it into the photo's edits; pasting replaces them.
 - Shrunk previews sample `clean()`, a copy with noise already reduced at the photo's own resolution. Reducing noise after shrinking would blur detail that the export keeps.
 - Colours stay linear Rec. 2020 until the tone curve. Don't clip values below zero before noise reduction: that turns dark high-ISO areas magenta.
-- TicoRAW is a patented format and `ticoraw` is published as source only. Don't commit its compiled package, and check the licensing before sharing a build that contains it.
+- TicoRAW is a patented format and `ticoraw` is published as source only. Don't commit its compiled package. The owner knows this and chose to publish the builds, which contain it.
 
 ## Performance
 Camera JPEGs (~20 MP, 6-7 MB) cost about 70 ms just to entropy-decode, even at reduced scale, so avoid decoding the same file twice:
@@ -103,9 +106,19 @@ Camera JPEGs (~20 MP, 6-7 MB) cost about 70 ms just to entropy-decode, even at r
 pip install pywebview pillow piexif geocoder
 tools\install_raw.bat            # RAW support for Develop and its AI tools (rawpy, ticoraw, onnxruntime; needs Rust and Git)
 python app.py                    # set APERTURE_DEVTOOLS=1 to open the web inspector
-buildApp.bat                     # PyInstaller build from app.spec (bundles ui, locales, fonts, icon)
+buildApp.bat                     # PyInstaller build from app.spec (bundles ui, locales, fonts, icon), then tools\release.py
 python test_details.py <jpg>     # quick EXIF and stamp-font check
 ```
+
+## Releasing a version
+Every version from 6.5 on updates itself, so what is pushed to `main` reaches the people who use Aperture.
+1. Raise `APP_VERSION` in `app.py` and describe the version in `release_notes.json` (`en` and `jp`; the app shows these lines).
+2. Run `buildApp.bat`. `tools/release.py` names the exe `dist/ApertureV<version>.exe` and writes `dist/latest.json`.
+3. Try the exe, then commit and push both files together. GitHub serves the new `latest.json` within about five minutes.
+
+- Never change an exe that is out already: its checksum is in `latest.json`. Fix it in a new version.
+- `updates.py` accepts downloads only from this repository (`SOURCES`). Versions already in use keep reading `dist/latest.json` on `main`, so that file has to stay there, with these fields. Its `url` may point at a GitHub release instead of `dist`.
+- GitHub takes at most 100 MB per file.
 
 ## Conventions
 - Single `main` branch; commit directly to it.

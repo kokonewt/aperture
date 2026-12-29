@@ -3,14 +3,12 @@
 A model is one ONNX file that is downloaded on first use, after asking, and checked against its known SHA-256. ONNX Runtime
 runs it on the graphics card through DirectML, or on the processor when that fails. Photos never leave the computer.
 """
-import hashlib
-import os
 import threading
 import time
-import urllib.request
 from pathlib import Path
 
 import core
+import fetch
 
 IDLE_S = 300            # seconds without work until a model leaves the graphics card (each takes a gigabyte or so there)
 
@@ -40,25 +38,7 @@ class Model:
 
     def download(self, progress, cancelled):
         """Fetch the file. progress(done, total) is called along the way; cancelled() stops it. Returns False when stopped."""
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        partial = self.path.with_name(self.file + ".part")
-        digest, done = hashlib.sha256(), 0
-        try:
-            request = urllib.request.Request(self.url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(request, timeout=30) as source, open(partial, "wb") as out:
-                while chunk := source.read(1 << 20):
-                    if cancelled():
-                        return False
-                    out.write(chunk)
-                    digest.update(chunk)
-                    done += len(chunk)
-                    progress(done, self.size)
-            if done != self.size or digest.hexdigest() != self.sha256:
-                raise ModelError("the download is incomplete or damaged")
-            os.replace(partial, self.path)
-            return True
-        finally:
-            partial.unlink(missing_ok=True)
+        return fetch.download(self.url, self.path, self.size, self.sha256, progress, cancelled)
 
     def warm_up(self):
         """Load the model (a second or more) so that the first result comes quickly."""

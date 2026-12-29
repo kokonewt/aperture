@@ -1374,6 +1374,8 @@ def default_settings():
         "tour_done": False,      # first-run tips seen
         "print_effects": True,   # printer, scanner and developing animations
         "dev_on_white": True,    # Develop shows photos on white
+        "check_updates": True,   # ask GitHub for a new version at every start
+        "update_told": "",       # the new version already pointed out once
         "window": None,
     }
 
@@ -1411,7 +1413,7 @@ def normalize_settings(raw):
         settings["backdrop"] = raw["backdrop"]
     if raw.get("postcard") in formats.POSTCARDS:
         settings["postcard"] = raw["postcard"]
-    for key in ("stamped", "add_border", "compress", "panel_open", "tour_done", "print_effects", "dev_on_white"):
+    for key in ("stamped", "add_border", "compress", "panel_open", "tour_done", "print_effects", "dev_on_white", "check_updates"):
         if isinstance(raw.get(key), bool):
             settings[key] = raw[key]
     details = raw.get("selected_details")
@@ -1435,6 +1437,8 @@ def normalize_settings(raw):
             if title and title not in cleaned:
                 cleaned.append(title)
         settings["recent_titles"] = cleaned[:MAX_RECENT_TITLES]
+    if isinstance(raw.get("update_told"), str):
+        settings["update_told"] = raw["update_told"][:20]
     if isinstance(raw.get("ig_name"), str):
         settings["ig_name"] = re.sub(r"[^A-Za-z0-9._]", "", raw["ig_name"])[:30]
     lineup = raw.get("lineup")

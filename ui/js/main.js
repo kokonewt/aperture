@@ -23,6 +23,8 @@ async function boot() {
   await refreshEverything();
   document.body.classList.add('ready');
   if (S.paths.root_ok && !S.settings.tour_done) setTimeout(startTour, 700);
+  if (b.updated) toast(t('update_done', { v: S.version }));
+  if (S.settings.check_updates) setTimeout(() => checkUpdates(true), 2500);       // after the first photo is on screen
 }
 
 async function refreshEverything() {
@@ -225,7 +227,7 @@ const handlers = {
     flushFolderReload();
   },
   model: modelEvent,
-  denoise: calmEvent,
+  denoise: calmEvent, update: updateEvent,
   async sd() {
     await refreshSd(true);
     renderRail();

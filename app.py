@@ -29,10 +29,11 @@ import core
 import denoise
 import raw as rawfile
 import subject
+import updates
 from models import ModelError
 
 APP_NAME = "Aperture"
-APP_VERSION = "6.4"
+APP_VERSION = "6.5"
 
 UI_DIR = Path(core.resource_path("ui"))
 LOCALES_DIR = Path(core.resource_path("locales"))
@@ -428,6 +429,9 @@ class Api:
         self._task_lock = threading.Lock()
         self._cancel = threading.Event()
         self._dropped = []
+        self._update = None                      # the new version found on GitHub
+        self._update_cancel = None               # Event, while it is being downloaded
+        self._updated = False                    # this start follows an update
         self._model_cancel = {}                  # name -> Event, for the AI models being downloaded
         self._preview_lock = threading.Lock()   # one preview render at a time...
         self._preview_gen = 0                   # ...and only the newest request is rendered
@@ -525,8 +529,11 @@ class Api:
         with self._settings_lock:
             settings = json.loads(json.dumps(self._settings))
         settings.pop("window", None)
+        threading.Thread(target=updates.tidy, daemon=True, name="tidy-update").start()
+        updated, self._updated = self._updated, False
         return {
             "version": APP_VERSION,
+            "updated": updated,
             "settings": settings,
             "paths": self._paths(),
             "fonts": self._fonts(),
@@ -796,6 +803,51 @@ class Api:
                     core.debug(f"{model.file}: {e}")
             threading.Thread(target=warm, daemon=True, name=f"{name}-warm").start()
         return {"ready": model.ready, "downloading": name in self._model_cancel, "mb": round(model.size / 1e6)}
+
+    def update(self, action="check"):
+        """New versions of Aperture. action: "check" (ask GitHub), "download" (progress follows as "update" events), "cancel",
+        "restart" (into the downloaded version) or "page" (open the downloads on GitHub)."""
+        if action == "check":
+            try:
+                found = self._update = updates.find(APP_VERSION)
+            except Exception as e:               # no connection, or an answer that makes no sense
+                core.debug(f"update check: {e}")
+                return {"error": str(e)}
+            return {"found": found and {"version": found["version"], "notes": found["notes"], "mb": round(found["size"] / 1e6)},
+                    "installable": updates.installable()}
+        if action == "download" and self._update and self._update_cancel is None:
+            found, cancel = self._update, threading.Event()
+            self._update_cancel = cancel
+
+            def progress(done, total):
+                if done * 100 // total != progress.last:
+                    progress.last = done * 100 // total
+                    self._emit("update", {"percent": progress.last})
+            progress.last = -1
+
+            def work():
+                result = {"done": True}
+                try:
+                    result["ok"] = updates.download(found, APP_VERSION, progress, cancel.is_set)
+                except Exception as e:           # no connection, a full disk, a damaged download
+                    traceback.print_exc()
+                    result["error"] = str(e)
+                self._update_cancel = None
+                self._emit("update", result)
+            threading.Thread(target=work, daemon=True, name="update-download").start()
+        elif action == "cancel" and self._update_cancel:
+            self._update_cancel.set()
+        elif action == "restart" and self._update:
+            if self._task is not None:
+                return {"busy": True}
+            try:
+                updates.switch(self._update, APP_VERSION)
+            except OSError as e:
+                return {"error": str(e)}
+            threading.Timer(0.2, self._window.destroy).start()       # after this call has returned to the page
+        elif action == "page":
+            open_in_shell(updates.PAGE)
+        return {}
 
     def begin_develop_export(self):
         """Exports are drawn by the page; claiming the task slot keeps imports out and the window open meanwhile."""
@@ -1148,6 +1200,7 @@ def initial_geometry(settings):
 
 
 def main():
+    updated = updates.wait_for_previous()
     core.load_available_fonts()
     settings = core.load_settings()
     if settings["root_dir"] and not core.apply_root_dir(settings["root_dir"]):
@@ -1155,6 +1208,7 @@ def main():
 
     server = MediaServer()
     api = Api(server, settings)
+    api._updated = updated
     geometry = initial_geometry(settings)
     window = webview.create_window(
         APP_NAME, url=f"{server.base_url}/", js_api=api,

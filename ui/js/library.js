@@ -24,7 +24,7 @@ function renderRail() {
     item('exports', 'share', t('nav_exports')),
     c.dropped ? item('dropped', 'tray', t('nav_dropped'), h('span', { class: 'rail-badge' }, c.dropped)) : null,
     h('div', { class: 'rail-spacer' }),
-    item('settings', 'gear', t('nav_settings')));
+    item('settings', 'gear', t('nav_settings'), U.found ? h('span', { class: 'rail-dot news' }) : null));
   const rail = $('#rail');
   const prevY = S.ui.railPillY;
   rail.replaceChildren(h('div', { class: 'brand-mark', title: 'Aperture' }, icon('aperture')), items);
