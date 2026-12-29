@@ -13,6 +13,9 @@ Layout, from left to right: **rail** (views) | **library panel** (photo list, re
 |------|------|
 | [core.py](../core.py) | All non-UI logic: folders, EXIF read/write, border/stamp/stitch rendering, settings, SD transfer, the RAW list, Recycle Bin. No UI imports, safe to import from tests and scripts. |
 | [raw.py](../raw.py) | RAW files: reads the NEF header, decodes to linear 16-bit camera values (`load_half` for the preview, `load_full` for 100% and export), Nikon's lens-correction data, and the edits (`normalize_edits`, saved beside the photo). No look or colour work happens here. |
+| [subject.py](../subject.py) | Finds the subject of a photo for masks, with BiRefNet (MIT, 490 MB). |
+| [denoise.py](../denoise.py) | AI Denoise: takes the noise out of the sensor data, before demosaicing, with Okeinla (GPL-3.0, 117 MB). Returns full-size pixels in the layout of `raw.load_full`. |
+| [models.py](../models.py) | What both models share: download on first use (after asking; size and SHA-256 are checked), ONNX Runtime on the graphics card or, failing that, the processor, and letting go of the memory after five idle minutes. |
 | [formats.py](../formats.py) | Print formats (postcard, instant, film, slide, postage, gallery, album): pure Pillow drawing, called by `core.render_ratio_image`. To add one, write `measure` and `paint`, register it in `FORMATS`, and add a `fmt_<name>` icon and `format_<name>` strings. Postcard (designs in `POSTCARDS`), instant and postage (`LOCATED`) also print where the photo was taken. |
 | [places.py](../places.py) | Offline nearest-town lookup for photo coordinates, so locations never leave the computer. Reads `resources/places.tsv.gz` (GeoNames, CC BY 4.0; rebuilt with [tools/build_places.py](../tools/build_places.py)). |
 | [app.py](../app.py) | pywebview entry point: local media HTTP server, the `Api` class exposed to JS, background tasks, folder/SD watchers, window events. |
@@ -23,10 +26,13 @@ Layout, from left to right: **rail** (views) | **library panel** (photo list, re
 | [ui/js/lineup.js](../ui/js/lineup.js) | The line-up strip in Exports: picking, drag reordering, undo and "Save in Order". Holds file names only and never moves or deletes exports. |
 | [ui/js/post.js](../ui/js/post.js) | The Exports canvas: the line-up as an Instagram-style carousel with push transitions and swiping. |
 | [ui/js/library.js](../ui/js/library.js) | Rail, library panel (tiles, selection, filter, zoom, resizer), list loading and deletion. |
+| [ui/js/picker.js](../ui/js/picker.js) | The gallery window (`openPicker`): choose photos out of a long list, grouped by day. To Do uses it. |
 | [ui/js/canvas.js](../ui/js/canvas.js) | Toolbar, the canvas stage (morphing frame, cross-fade, compare), live preview, empty-state guides, full-screen viewer. |
 | [ui/js/gl.js](../ui/js/gl.js) | The RAW developer: a WebGL2 `Developer` that turns decoded values into the finished picture. Preview, thumbnails, histogram and export all use it, so they match. |
 | [ui/js/auto.js](../ui/js/auto.js) | Auto (light) and Auto Level: pure calculations on small renders, no DOM. |
-| [ui/js/develop.js](../ui/js/develop.js) | The Develop view: canvas with zoom, crop and white-balance tools, grouped sliders, colour mixer, curve, histogram with clipping warnings, presets, undo, copy/paste and export. State is in `D`. |
+| [ui/js/develop.js](../ui/js/develop.js) | The Develop view: canvas with zoom, crop and white-balance tools, grouped sliders, colour mixer and colour wheel, curve, histogram with clipping warnings, presets, undo, copy/paste and export. State is in `D`. |
+| [ui/js/ai.js](../ui/js/ai.js) | Asking for and following a model's download (`haveModel`), and AI Denoise: fetching the clean pixels and its controls. |
+| [ui/js/masks.js](../ui/js/masks.js) | Masks in Develop: finding the subject, gradient handles, the brush, and their panel. |
 | [ui/js/inspector.js](../ui/js/inspector.js) | Frame / Stitch / Info inspectors and the Exports details panel, plus the map sheet. |
 | [ui/js/pages.js](../ui/js/pages.js) | Full-width pages (Welcome, Import, Settings) and the first-run tour. |
 | [ui/js/main.js](../ui/js/main.js) | Boot, theme and layout, view/mode switching, Python event handlers, keyboard shortcuts, drag and drop. |
@@ -35,16 +41,18 @@ Layout, from left to right: **rail** (views) | **library panel** (photo list, re
 | [locales/en.json](../locales/en.json), [locales/jp.json](../locales/jp.json) | UI strings. Keys ending `_one` are English singular forms; `{name}` placeholders must match between languages. |
 
 ### Folder layout (derived from the user-chosen root)
-- `ROOT/100NZ502/NEFs`: RAW files, with Aperture's edits beside them as `<name>.aperture.json`. `ROOT/100NZ502` itself may hold camera JPGs from earlier versions. The flagged photos of the folder are in `aperture-flags.json`.
+- `ROOT/100NZ502/NEFs`: RAW files, with Aperture's edits beside them as `<name>.aperture.json`. `ROOT/100NZ502` itself may hold camera JPGs from earlier versions. The flagged photos of the folder are in `aperture-flags.json`, the To Do list in `aperture-todo.json` (`raw.MARK_FILES`).
 - `ROOT/Edited`: finished photos from Develop or Lightroom; framed output in `ROOT/Edited/Bordered`; numbered post sets in `ROOT/Edited/Posts/<date>`
 - The SD card is found by scanning removable drives for `DCIM/100NZ502`.
+
+The AI models are in `models` and the subjects found for masks are in `subjects`, both beside `settings.json`. They can be deleted: the app gets them again when needed.
 
 Settings live in `%USERPROFILE%/AppData/Local/Aperture/settings.json` (`core.load_settings` / `core.save_settings`, normalized by `core.normalize_settings`). Imported stamp fonts (TTF/OTF) go in the `fonts` folder beside it; resolve any stamp font with `core.font_path()`.
 
 ## How Python and JS talk
 - JS calls Python through `window.pywebview.api.<method>()` (wrapped as `call()` in `ui/js/base.js`). Every public method of `Api` is exposed, so keep helpers and attributes private (leading underscore).
-- Python pushes events to JS with `Api._emit(name, payload)`, which calls `window.Aperture.onEvent`. Events: `task` (export/import progress and completion), `folders` (a watched folder changed), `sd` (card inserted/removed), `dropped` (files dropped on the window).
-- Images reach the page as URLs on the local `MediaServer` (`/thumb`, `/view`, `/preview`, `/raw`), never as base64. Develop posts pixels back the same way: `/drawn` (a list thumbnail) and `/developed` (a full-size export).
+- Python pushes events to JS with `Api._emit(name, payload)`, which calls `window.Aperture.onEvent`. Events: `task` (export/import progress and completion), `folders` (a watched folder changed), `sd` (card inserted/removed), `dropped` (files dropped on the window), `model` (progress of an AI model's download), `denoise` (progress of AI Denoise on the photo on screen).
+- Images reach the page as URLs on the local `MediaServer` (`/thumb`, `/view`, `/preview`, `/raw`, `/subject`), never as base64. Develop posts pixels back the same way: `/drawn` (a list thumbnail), `/developed` (a full-size export) and `/subject` (a small copy to find the subject in).
 - Long work (export, import) runs through `Api._run_task` on a worker thread; only one task runs at a time and it can be cancelled.
 
 ## Critical Patterns
@@ -61,8 +69,17 @@ Settings live in `%USERPROFILE%/AppData/Local/Aperture/settings.json` (`core.loa
 - Never write to a NEF. Edits are sparse: only values that differ from the default are stored, and an unedited photo has no `.aperture.json`. Add a new setting to `raw.normalize_edits` and `raw.default_edits`, a shader uniform in `gl.js` and a slider in `developPanel()`.
 - `GEOMETRY_KEYS` (crop, angle, turns, ratio) belong to one photo and are never pasted onto others.
 - Decoding: Nikon's High Efficiency NEFs go through `ticoraw` (to an in-memory DNG), then `rawpy` rebuilds full colour. Other NEFs go straight to `rawpy`. Both load lazily, so the rest of the app works without them; [tools/install_raw.bat](../tools/install_raw.bat) installs them.
-- Render steps in `gl.js`: `linear` once per photo, then per view `detail()` (lens, crop, noise, sharpening; cached until one of them changes) and `finish` (white balance, texture, clarity, dehaze, vignette, tone, colour, mixer; every slider move). Clarity and dehaze compare with a blurred copy of the whole photo (`surroundings()`, `around()`), which is drawn only when they are used, so export tiles show no seams.
+- Render steps in `gl.js`: `linear` once per photo (and when the strength of AI Denoise changes), then per view `detail()` (lens, crop, noise, sharpening; cached until one of them changes) and `finish` (white balance, texture, clarity, dehaze, vignette, tone, colour, mixer, grading, grain; every slider move). `weigh()` sits between them and keeps how much each mask covers each pixel. Clarity and dehaze compare with a blurred copy of the whole photo (`surroundings()`, `around()`), which is drawn only when they are used, so export tiles show no seams.
 - The colour mixer is 24 flat keys, `mix_<colour>_<h|s|l>` (`MIX_COLORS` in `gl.js`, `EDIT_RANGES` in `raw.py`). A slider belongs to a group in `DEV_GROUPS`, which gives the group its dot and its reset button.
+- Masks (`masks` in the edits, at most 8) add their own values to the global ones inside `finish`. `LOCAL_KEYS` in `gl.js` and `MASK_VALUES` in `raw.py` list them in the same order. Shapes and strokes use the sensor's own coordinates (`toMask`/`fromMask`), so crop, rotation and lens correction don't move them. "Background" is a subject mask turned around.
+- A subject mask is stored without its outline; every photo looks up its own (`readyMasks`), so pasting it onto other photos works. An export waits for it and fails with a message rather than leaving it out. A photo without a clear subject skips the mask.
+- AI Denoise is one edit, `ai_denoise` (strength in percent, missing = off), and takes the place of `nr_luma` and `nr_color`. Python takes out all the noise once per photo (about 2 s, two photos kept in memory). `linear` in `gl.js` blends that with the original, so the strength changes live and highlights are rebuilt from the recorded values. What is left of the noise only changes brightness.
+- The network also drops some very fine detail. `lost` in `gl.js` compares what it removed with the noise the camera makes (`Developer.NOISE`, measured on the owner's photos), and `linear` puts back whatever noise can't explain.
+- An export with AI Denoise waits for it and fails with a message rather than leaving it out. On screen, only the photo shown last is worked on (`MediaServer.on_screen`), and the next one is prepared ahead.
+- The ordinary noise reduction replaces stray pixels only where their surroundings are flat. Without that condition it smears leaves, hair and other fine texture.
+- The model's outline is used as it is: a guided filter that pulled it onto the photo's edges only made it frayed.
+- Views drawn from a half-size decode are sharpened slightly more (`Developer.CRISP`), and its red and blue pixels are moved a quarter pixel into place (`linear`). Both were measured against exports shrunk to the same size.
+- Grain is computed from the position on the photo, so previews and export tiles agree; shrunk views show less of it, as a shrunk export would.
 - `LIGHT_GOAL` in `auto.js` is fitted to the owner's finished photos, so Auto is gentle on purpose. Auto Level measures twice and gives up when the turned photo still looks tilted: a wrong turn is worse than none.
 - Flags (`raw.set_flags`, `library.js`) mark photos for a bulk export. Changing the filter deselects photos that drop out of the list. An unreadable flags file is never overwritten.
 - Presets hold a look without crop, in `presets.json` beside `settings.json` (older versions drop settings they don't know). Applying one merges it into the photo's edits; pasting replaces them.
@@ -73,7 +90,7 @@ Settings live in `%USERPROFILE%/AppData/Local/Aperture/settings.json` (`core.loa
 ## Performance
 Camera JPEGs (~20 MP, 6-7 MB) cost about 70 ms just to entropy-decode, even at reduced scale, so avoid decoding the same file twice:
 - Thumbnails are cached on disk in `%LOCALAPPDATA%/Aperture/thumbs` (`MediaServer._thumb_bytes`, pruned at startup).
-- Previews render from `core.load_preview_source()`, an in-memory cache of the shrunk source. Settings changes re-render in ~10 ms. `Api.prefetch_previews` warms it for the next and previous photos.
+- Previews render from `core.load_preview_source()`, an in-memory cache of the shrunk source. They are drawn at the size of the screen (`previewPx`), and at `PREVIEW_QUICK` while a slider moves. Settings changes re-render in 20 to 100 ms. `Api.prefetch_previews` warms it for the next and previous photos.
 - `core.open_image_upright(path, max_side=...)` decodes JPEGs at 1/2, 1/4 or 1/8 scale. Exports always use full resolution.
 - `Api.render_preview` renders one preview at a time, and superseded requests return `{"stale": True}`. Batch exports run on `EXPORT_WORKERS` threads.
 - The photo list is virtualized (`renderWindow` in `ui/js/library.js`): only tiles near the viewport exist in the DOM. Don't query `.tile` elements to find photos; use `S.lists`, `S.ui.grid` and `revealPath()`.
@@ -84,7 +101,7 @@ Camera JPEGs (~20 MP, 6-7 MB) cost about 70 ms just to entropy-decode, even at r
 ## Running and building
 ```powershell
 pip install pywebview pillow piexif geocoder
-tools\install_raw.bat            # RAW support for Develop (rawpy, ticoraw; needs Rust and Git)
+tools\install_raw.bat            # RAW support for Develop and its AI tools (rawpy, ticoraw, onnxruntime; needs Rust and Git)
 python app.py                    # set APERTURE_DEVTOOLS=1 to open the web inspector
 buildApp.bat                     # PyInstaller build from app.spec (bundles ui, locales, fonts, icon)
 python test_details.py <jpg>     # quick EXIF and stamp-font check
@@ -98,4 +115,8 @@ python test_details.py <jpg>     # quick EXIF and stamp-font check
 - Sliders show their effect while dragging: pass `onScrub` to `sliderRow` and call `scrubSetting()`, which renders with unsaved values; `onCommit` saves on release.
 - Slider handles are 4 px wide everywhere (`KNOB` in `develop.js` must match `.slider` in `styles.css`). `editSlider` handles the pointer itself: Shift moves a fifth as far, and the number can be typed, dragged or stepped with the arrow keys.
 - Never leave a pane blank: an empty list or empty selection shows a guide with the next step as a button.
+- Develop, Edited and Dropped open on their first photo when none is selected (`selectFirstPhoto`); Esc still deselects.
+- The photo list collapses with the tab on its edge (`#panel-tab`), the toolbar button or Ctrl+B; while it is hidden, all four arrow keys go one photo at a time.
+- Develop shows photos on white by default (`dev_on_white`, key B).
+- To Do in Develop is a list the user fills by hand (gallery window, T, or right-click); exporting a photo takes it off. To Do in Edited is something else: photos without an export in the current ratio.
 - Use `h()`/`add()`/`fill()` to build DOM; they skip `null`/`false` children. `replaceChildren`/`append` would print them as text.

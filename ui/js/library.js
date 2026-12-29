@@ -80,7 +80,7 @@ function renderPanel() {
     view === 'develop' && items.length ? segmented([
       { value: 'all', label: t('filter_all') },
       { value: 'flagged', icon: 'flag', label: h('span', { class: 'flag-count' }), title: t('filter_flagged') },
-      { value: 'todo', label: t('filter_todo'), title: t('dev_todo_tip') },
+      { value: 'todo', label: t('dev_todo'), title: t('dev_todo_tip') },
       { value: 'done', label: t('filter_done_short'), title: t('dev_done_tip') },
     ], S.developFilter, setDevelopFilter, 'small four') : null,
     view === 'develop' && items.length ? h('div', { class: 'flag-bar' }) : null,
@@ -105,7 +105,7 @@ function renderPanel() {
   const foot = h('div', { class: 'panel-foot' });
   S.ui.panelBody = body; S.ui.panelFoot = foot;
   inner.replaceChildren(head, body, foot);
-  if (view === 'develop') renderFlagBar();
+  if (view === 'develop') renderListBar();
   renderPanelBody(true);
   renderPanelFoot();
 }
@@ -239,7 +239,7 @@ function renderPanelFoot() {
   zoom.addEventListener('input', syncZoom);
   zoom.addEventListener('change', () => setSetting({ tile_size: Number(zoom.value) }, { rerender: false, preview: false }));
   syncZoom();
-  const text = sel.size ? tn('n_selected', sel.size, { total: (S.lists[view] || []).length }) : tn('n_photos', items.length);
+  const text = sel.size ? tn('n_selected', sel.size, { total: (view === 'develop' ? items : S.lists[view] || []).length }) : tn('n_photos', items.length);
   const action = sel.size
     ? h('button', { class: 'btn ghost', onClick: () => guardInfo().then(ok => ok && clearSelection()) }, t('deselect'))
     : (items.length ? h('button', { class: 'btn ghost', onClick: () => guardInfo().then(ok => ok && selectAll()), title: 'Ctrl+A' }, t('select_all')) : null);
@@ -253,9 +253,11 @@ function renderPanelEmpty(view) {
   if (view === 'develop' && S.developFilter === 'flagged' && (S.lists.develop || []).length) {
     return h('div', { class: 'panel-empty' }, icon('flag'), h('div', { class: 't1' }, t('flag_none')), h('div', { class: 't2' }, t('flag_none_body')));
   }
-  if (view === 'develop' && S.developFilter !== 'all' && (S.lists.develop || []).length) {
-    const todo = S.developFilter === 'todo';
-    return h('div', { class: 'panel-empty' }, icon('checkCircle'), h('div', { class: 't1' }, t(todo ? 'empty_todo_title' : 'dev_none_done')), h('div', { class: 't2' }, t(todo ? 'dev_all_done' : 'dev_none_done_body')));
+  if (view === 'develop' && S.developFilter === 'todo' && (S.lists.develop || []).length) {
+    return h('div', { class: 'panel-empty' }, icon('todo'), h('div', { class: 't1' }, t('todo_none')), h('div', { class: 't2' }, t('todo_none_body')), chooseTodoButton());
+  }
+  if (view === 'develop' && S.developFilter === 'done' && (S.lists.develop || []).length) {
+    return h('div', { class: 'panel-empty' }, icon('checkCircle'), h('div', { class: 't1' }, t('dev_none_done')), h('div', { class: 't2' }, t('dev_none_done_body')));
   }
   const filtered = view === 'edited' && S.filter !== 'all' && (S.lists.edited || []).length;
   if (filtered) {
@@ -315,12 +317,14 @@ function updateTile(tile, item, view, curPath = (currentItem(view) || {}).path) 
     tile._flag.title = `${t(tile._flagged ? 'unflag' : 'flag')} (P)`;
   }
   // Badges don't depend on the selection: rebuild them only when what they show changes.
-  const sig = `${(item.exported || []).join(',')}|${S.settings.ratio}|${item.edited}|${item.done}|${S.settings.app_language}`;
+  const todo = view === 'develop' && item.todo && S.developFilter !== 'todo';
+  const sig = `${(item.exported || []).join(',')}|${S.settings.ratio}|${item.edited}|${item.done}|${todo}|${S.settings.app_language}`;
   if (tile._badgeSig === sig) return;
   tile._badgeSig = sig;
   const badges = [];
   for (const r of item.exported || []) badges.push(h('span', { class: 'badge' + (r === S.settings.ratio ? ' done' : '') }, r));
   if (item.edited) badges.push(h('span', { class: 'badge', title: t('dev_badge_edited') }, icon('sliders')));
+  if (todo) badges.push(h('span', { class: 'badge', title: t('dev_badge_todo') }, icon('todo')));
   if (item.done) badges.push(h('span', { class: 'badge done', title: t('dev_badge_done') }, icon('check')));
   tile.children[1].replaceChildren(...badges);
 }
@@ -333,64 +337,69 @@ function refreshTileStates() {
 }
 
 // ---------------------------------------------------------------------------
-// Flags (Develop): mark the photos worth keeping, then export them all at once
+// Lists (Develop). Flagged: the photos worth keeping, to export all at once. To Do: the photos to work on next,
+// chosen by hand; a photo leaves it when it is exported.
 // ---------------------------------------------------------------------------
 /** Show some of the photos. Those that drop out of the list are deselected, so an export never includes a photo you can't see. */
 function setDevelopFilter(value) {
   S.developFilter = value;
-  renderFlagBar();
+  renderListBar();
   renderPanelBody();
   const sel = S.sel.develop, shown = new Set(visibleItems('develop').map(i => i.path)), gone = [...sel].filter(p => !shown.has(p));
   for (const p of gone) sel.delete(p);
-  if (gone.length || !sel.size) selectionChanged(); else renderPanelFoot();
+  const kept = sel.size;
+  if (!sel.size) selectFirstPhoto();
+  if (gone.length || !kept) selectionChanged(); else renderPanelFoot();
 }
 
 const flaggedItems = () => (S.lists.develop || []).filter(i => i.flagged);
 const allFlagged = paths => { const on = new Set(flaggedItems().map(i => i.path)); return paths.every(p => on.has(p)); };
 
-let flagging = Promise.resolve();                // one change at a time, in order
-function setFlags(paths, on) {
-  const wanted = new Set(paths), items = (S.lists.develop || []).filter(i => wanted.has(i.path) && !!i.flagged !== on);
-  if (!items.length) return flagging;
-  for (const i of items) i.flagged = on;
-  flagsChanged();
-  flagging = flagging.then(async () => {
-    const res = await call('set_flags', items.map(i => i.path), on);
+let marking = Promise.resolve();                 // one change at a time, in order
+/** kind: 'flagged' or 'todo'. */
+function setMarks(kind, paths, on) {
+  const wanted = new Set(paths), items = (S.lists.develop || []).filter(i => wanted.has(i.path) && !!i[kind] !== on);
+  if (!items.length) return marking;
+  for (const i of items) i[kind] = on;
+  marksChanged(kind);
+  marking = marking.then(async () => {
+    const res = await call('set_marks', kind, items.map(i => i.path), on);
     if (res && !res.error) return;
-    for (const i of items) i.flagged = !on;
-    flagsChanged();
-    if (res) toast(t('flag_failed', { msg: res.error }), { kind: 'error' });
+    for (const i of items) i[kind] = !on;
+    marksChanged(kind);
+    if (res) toast(t(kind === 'todo' ? 'todo_failed' : 'flag_failed', { msg: res.error }), { kind: 'error' });
   });
-  return flagging;
+  return marking;
 }
+const setFlags = (paths, on) => setMarks('flagged', paths, on);
 
-function flagsChanged() {
+function marksChanged(kind) {
   if (S.view !== 'develop') return;
   refreshTileStates();
-  renderFlagBar();
-  if (S.developFilter === 'flagged') {
-    // A photo that just lost its flag leaves this list: go on with the one after it.
+  renderListBar();
+  if (S.developFilter === kind) {
     const before = S.ui.grid ? S.ui.grid.items : [], shown = new Set(visibleItems().map(i => i.path)), sel = S.sel.develop, gone = [...sel].filter(p => !shown.has(p));
     renderPanelBody();
-    if (gone.length) {
+    if (gone.length) {                           // photos that just left this list: go on with the one after them
       const last = Math.max(...gone.map(p => before.findIndex(i => i.path === p))), next = before.slice(last + 1).find(i => shown.has(i.path)) || [...before].reverse().find(i => shown.has(i.path));
       for (const p of gone) sel.delete(p);
       if (next && !sel.size) { sel.add(next.path); S.focus.develop = S.anchor.develop = next.path; }
-      selectionChanged();
-      return;
     }
+    if (!before.length) selectFirstPhoto();
+    if (gone.length || !before.length || !shown.size) { selectionChanged(); return; }
   }
   renderPanelFoot();
   if (D.root && currentItem()) renderDevCaption();
 }
 
-/** The number on the Flagged filter and, while it is on, the button that exports them all. */
-function renderFlagBar() {
+/** The number on the Flagged filter and the buttons that go with Flagged and To Do. */
+function renderListBar() {
   const bar = $('.flag-bar', S.ui.panelBody ? S.ui.panelBody.parentElement : document), n = flaggedItems().length;
   if (!bar) return;
   $('.flag-count', bar.parentElement).textContent = n || '';
-  bar.classList.toggle('hidden', S.developFilter !== 'flagged' || !n);
-  fill(bar, h('button', { class: 'btn primary', id: 'export-flagged', disabled: !!S.task, title: `${t('dev_export_tip')} (Ctrl+Shift+E)`, onClick: () => exportFlagged() }, icon('share'), tn('flag_export_n', n)),
+  bar.classList.toggle('hidden', !['flagged', 'todo'].includes(S.developFilter) || !visibleItems('develop').length);
+  if (S.developFilter === 'todo') fill(bar, h('button', { class: 'btn tint', id: 'todo-add', onClick: chooseTodo }, icon('plus'), t('todo_add')), h('button', { class: 'btn', id: 'todo-clear', onClick: () => removeTodo(todoItems().map(i => i.path)) }, t('todo_clear')));
+  else fill(bar, h('button', { class: 'btn primary', id: 'export-flagged', disabled: !!S.task, title: `${t('dev_export_tip')} (Ctrl+Shift+E)`, onClick: () => exportFlagged() }, icon('share'), tn('flag_export_n', n)),
     h('button', { class: 'btn ghost icon', title: t('flag_clear'), onClick: clearFlags }, icon('x')));
 }
 
@@ -399,6 +408,38 @@ function clearFlags() {
   setFlags(paths, false);
   toast(tn('flag_cleared', paths.length), { kind: 'info', iconName: 'flag', action: { label: t('undo'), fn: () => setFlags(paths, true) } });
 }
+
+const todoItems = () => (S.lists.develop || []).filter(i => i.todo);
+const allTodo = paths => { const on = new Set(todoItems().map(i => i.path)); return paths.every(p => on.has(p)); };
+
+function addTodo(paths) {
+  const on = new Set(todoItems().map(i => i.path)), n = paths.filter(p => !on.has(p)).length;
+  setMarks('todo', paths, true);
+  toast(tn('todo_added', n), { kind: 'info', iconName: 'todo' });
+}
+
+function removeTodo(paths) {
+  setMarks('todo', paths, false);
+  toast(tn('todo_removed', paths.length), { kind: 'info', iconName: 'todo', action: { label: t('undo'), fn: () => setMarks('todo', paths, true) } });
+}
+
+function toggleTodo(paths) { if (allTodo(paths)) removeTodo(paths); else addTodo(paths); }
+
+/** Pick photos for To Do out of all of them. */
+function chooseTodo() {
+  openPicker({
+    title: t('todo_title'), items: S.lists.develop, taken: i => i.todo, takenLabel: t('dev_todo'),
+    filters: [
+      { value: 'all', label: t('filter_all'), test: () => true, empty: '' },
+      { value: 'flagged', icon: 'flag', label: t('pick_flagged'), test: i => i.flagged, empty: t('flag_none') },
+      { value: 'new', label: t('pick_new'), title: t('pick_new_tip'), test: i => !i.done, empty: t('dev_all_done') },
+    ],
+    confirm: n => (n ? tn('todo_add_n', n) : t('todo_add')),
+    onDone: paths => setMarks('todo', paths, true),
+  });
+}
+
+const chooseTodoButton = () => h('button', { class: 'btn primary todo-choose', onClick: chooseTodo }, icon('plus'), t('todo_choose'));
 
 /** Export every flagged photo; those already in Edited only when asked to. */
 async function exportFlagged() {
@@ -464,6 +505,7 @@ function onGridContext(e) {
   const items = [
     ...(view === 'develop' ? [
       { label: t(allFlagged(paths) ? 'unflag' : 'flag'), icon: 'flag', action: () => { setFlags(paths, !allFlagged(paths)); } },
+      { label: t(allTodo(paths) ? 'todo_remove_sel' : 'todo_add_sel'), icon: 'todo', action: () => toggleTodo(paths) },
       { label: t('dev_copy'), icon: 'copy', disabled: !D.info, action: copyEdits },
       { label: tn('dev_paste_n', paths.length), icon: 'paste', disabled: !D.info || !D.clip, action: () => { pasteEdits(); } },
       'sep',
@@ -535,7 +577,7 @@ function stepCurrent(delta) {
 function moveFocus(dx, dy, extend) {
   const view = S.view, items = visibleItems(view);
   if (!items.length) return;
-  const cols = S.ui.grid && S.ui.grid.m ? S.ui.grid.m.cols : 1;
+  const cols = S.settings.panel_open && S.ui.grid && S.ui.grid.m ? S.ui.grid.m.cols : 1;   // no rows to jump while the list is hidden
   let idx = items.findIndex(i => i.path === S.focus[view]);
   idx = idx < 0 ? 0 : clamp(idx + dx + dy * cols, 0, items.length - 1);
   const path = items[idx].path;
@@ -640,6 +682,14 @@ function togglePanel(force) {
   setSetting({ panel_open: open }, { rerender: false, preview: false });
   applyLayout();
   renderToolbar();
+}
+
+/** The tab on the edge between the list and the photo; it stays put (at the left edge) while the list is hidden. */
+function bindPanelTab() {
+  const tab = $('#panel-tab');
+  tab.append(icon('chevronLeft'));
+  tab.addEventListener('mousedown', e => e.preventDefault());   // keep the keyboard on the photo
+  tab.addEventListener('click', () => togglePanel());
 }
 
 function bindPanelResizer() {

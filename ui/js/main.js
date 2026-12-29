@@ -16,6 +16,7 @@ async function boot() {
   document.documentElement.style.setProperty('--tile', (S.settings.tile_size || 112) + 'px');
   bindGlobalEvents();
   bindPanelResizer();
+  bindPanelTab();
   S.ui.enterAnim = true;
   S.ui.pageEnter = true;
   S.ui.developFirst = true;
@@ -30,9 +31,10 @@ async function refreshEverything() {
   renderAll();
 }
 
-/** Start with the first photo open in the canvas (the caller renders). */
+/** With nothing selected, open the first photo in the canvas (the caller renders). Stitch needs two and keeps its guide. */
 function selectFirstPhoto() {
-  const first = isWorkView() && !S.sel[S.view].size && visibleItems()[0];
+  const wanted = S.view === 'develop' ? isLibView() : isWorkView() && S.mode !== 'stitch';
+  const first = wanted && !S.sel[S.view].size && visibleItems()[0];
   if (!first) return;
   S.sel[S.view].add(first.path);
   S.focus[S.view] = S.anchor[S.view] = first.path;
@@ -67,6 +69,10 @@ function applyLayout() {
   app.classList.toggle('panel-hidden', !lib || !S.settings.panel_open);
   main.classList.toggle('bare', !lib);
   work.classList.toggle('no-inspector', !lib);
+  const tab = $('#panel-tab');
+  tab.title = `${t('toggle_panel')} (Ctrl+B)`;
+  tab.setAttribute('aria-label', t('toggle_panel'));
+  tab.setAttribute('aria-expanded', String(!!S.settings.panel_open));
 }
 
 function renderAll() {
@@ -90,18 +96,22 @@ async function guardInfo() {
   return ok;
 }
 
-const listSig = view => (S.lists[view] || []).map(i => `${i.path}|${i.mtime}|${(i.exported || []).join(',')}|${i.thumb}|${i.done ? 1 : 0}|${i.flagged ? 1 : 0}`).join('\n');
+const listSig = view => (S.lists[view] || []).map(i => `${i.path}|${i.mtime}|${(i.exported || []).join(',')}|${i.thumb}|${i.done ? 1 : 0}|${i.flagged ? 1 : 0}|${i.todo ? 1 : 0}`).join('\n');
 
-async function setView(view) {
+/** pick: open the first photo if none is selected there. */
+async function setView(view, { pick = true } = {}) {
   if (S.view === view) return;
   if (!await guardInfo()) return;
   closeMenus();
-  navigate(() => {
+  let drawn;
+  const switched = navigate(() => {
     S.view = view;
     S.info = null;
     S.details = null;
     S.ui.enterAnim = true;
     S.ui.pageEnter = true;
+    if (pick) selectFirstPhoto();
+    drawn = listSig(view);
     syncStitchOrder();
     applyLayout();
     renderRail();
@@ -111,13 +121,17 @@ async function setView(view) {
     renderInspector();
   });
   if (LIB_VIEWS.includes(view)) {
-    const before = listSig(view);
     await loadList(view);
+    await switched;   // the list can arrive before the transition has changed the view
     if (S.view === view) renderLineup();
-    if (S.view === view && listSig(view) !== before) { renderPanel(); renderToolbar(); renderCanvas(); renderInspector(); }
+    if (S.view === view && listSig(view) !== drawn) {
+      if (pick) selectFirstPhoto();   // the list wasn't there yet on the first visit
+      renderPanel(); renderToolbar(); renderCanvas(); renderInspector();
+    }
   }
   if (view === 'import') {
     await refreshSd(false);
+    await switched;
     if (S.view === 'import') renderCanvas();
     renderRail();
   }
@@ -146,7 +160,7 @@ async function setSetting(patch, { rerender = true, preview = true } = {}) {
 }
 
 async function showAndSelect(view, outputs) {
-  await setView(view);
+  await setView(view, { pick: false });
   await loadList(view);
   const present = new Set(visibleItems(view).map(i => i.path));
   const paths = outputs.filter(p => present.has(p));
@@ -210,6 +224,8 @@ const handlers = {
     if ((p.changed || []).includes('develop')) refreshSd(false).then(renderRail);
     flushFolderReload();
   },
+  model: modelEvent,
+  denoise: calmEvent,
   async sd() {
     await refreshSd(true);
     renderRail();

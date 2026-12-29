@@ -59,8 +59,17 @@ const ICONS = {
   rotate: '<polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>',
   pipette: '<path d="m2 22 1-1h3l9-9"/><path d="M3 21v-3l9-9"/><path d="m15 6 3.4-3.4a2.1 2.1 0 1 1 3 3L18 9l.4.4a2.1 2.1 0 1 1-3 3l-3.8-3.8a2.1 2.1 0 1 1 3-3l.4.4Z"/>',
   flag: '<path d="M5 22V4"/><path d="M5 4c4-2.500 7 2.500 14 0v11c-7 2.500-10-2.500-14 0"/>',
+  todo: '<polyline points="3 6 4.500 7.500 7 4.500"/><polyline points="3 12.500 4.500 14 7 11"/><line x1="11" y1="6" x2="21" y2="6"/><line x1="11" y1="12.500" x2="21" y2="12.500"/><line x1="11" y1="19" x2="21" y2="19"/><line x1="4" y1="19" x2="6" y2="19"/>',
   level: '<line x1="2" y1="12" x2="22" y2="12"/><path d="M8 12a4 4 0 0 0 8 0"/>',
   wand: '<path d="M4 20L15 9"/><path d="M17.500 3v4M15.500 5h4"/><path d="M20 12v3M18.500 13.500h3"/><path d="M9.500 3v3M8 4.500h3"/>',
+  mask: '<rect x="3" y="4" width="18" height="16" rx="2.5"/><circle cx="12" cy="12" r="4.2" stroke-dasharray="2.6 2.6"/>',
+  person: '<circle cx="12" cy="8" r="4"/><path d="M4.5 21a7.5 7.5 0 0 1 15 0"/>',
+  backdrop: '<rect x="3" y="3" width="18" height="18" rx="2.5"/><circle cx="12" cy="10.500" r="2.800"/><path d="M6.500 21a5.500 5.500 0 0 1 11 0"/><path d="M3 9l5-6M3 15l4.500-5.400M16 3l-1.500 1.800M21 5l-4 4.800M21 11l-3.500 4.200"/>',
+  linear: '<rect x="3" y="3" width="18" height="18" rx="2.5"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="3" y1="13" x2="21" y2="13" stroke-dasharray="3 2.4"/><line x1="3" y1="17" x2="21" y2="17" stroke-dasharray="1 3"/>',
+  radial: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4" stroke-dasharray="2.500 2.500"/>',
+  brush: '<path d="M20.500 3.500c-1.400-1.400-3.500 0-4.800 1.200L8.500 12l3.500 3.500 7.300-7.200c1.200-1.300 2.600-3.400 1.200-4.800z"/><path d="M8.500 12c-3 0-4 2-4 4.200 0 1.800-1 2.800-2 3.300 3.500 1.500 9.500 1 9.500-4"/>',
+  invert: '<circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/>',
+  surround: '<rect x="2.500" y="3.500" width="19" height="17" rx="2.500"/><rect x="7" y="8" width="10" height="8" rx="0.500" fill="currentColor"/>',
   sliders: '<line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>',
 };
 

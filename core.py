@@ -1373,6 +1373,7 @@ def default_settings():
         "panel_open": True,
         "tour_done": False,      # first-run tips seen
         "print_effects": True,   # printer, scanner and developing animations
+        "dev_on_white": True,    # Develop shows photos on white
         "window": None,
     }
 
@@ -1410,7 +1411,7 @@ def normalize_settings(raw):
         settings["backdrop"] = raw["backdrop"]
     if raw.get("postcard") in formats.POSTCARDS:
         settings["postcard"] = raw["postcard"]
-    for key in ("stamped", "add_border", "compress", "panel_open", "tour_done", "print_effects"):
+    for key in ("stamped", "add_border", "compress", "panel_open", "tour_done", "print_effects", "dev_on_white"):
         if isinstance(raw.get(key), bool):
             settings[key] = raw[key]
     details = raw.get("selected_details")
@@ -1695,7 +1696,7 @@ def execute_transfer(plan, nef_dir=None, progress=None, should_cancel=None):
 # ----------------------------------------------------------------------
 
 def list_raws(nef_dir=None, edited_dir=None):
-    """RAW photos, newest first: when each was last edited (0 = never), whether Edited has an export of it, whether it is flagged."""
+    """RAW photos, newest first: when each was last edited (0 = never), whether Edited has an export of it, whether it is flagged or on the To Do list."""
     nef_dir = Path(nef_dir or NEF_DIR)
     edited_dir = Path(edited_dir or get_edited_dir())
     edited_at = {}
@@ -1705,15 +1706,18 @@ def list_raws(nef_dir=None, edited_dir=None):
     # DSC_0101.JPG, DSC_0101-2.JPG...: Lightroom and Aperture number further exports the same way.
     done = {re.sub(r"-\d+$", "", p.stem.lower()) for p in list_files_with_ext(edited_dir, IMAGE_EXTENSIONS)}
     entries = list_photos(nef_dir, extensions=RAW_EXTENSIONS)
-    try:
-        flagged = rawfile.load_flags(nef_dir)
-    except rawfile.RawError as e:                # the photos still list; flagging one reports the problem
-        print(e)
-        flagged = set()
+    marks = {}
+    for kind in rawfile.MARK_FILES:
+        try:
+            marks[kind] = rawfile.load_marks(nef_dir, kind)
+        except rawfile.RawError as e:            # the photos still list; marking one reports the problem
+            print(e)
+            marks[kind] = set()
     for e in entries:
         stem = e["stem"].lower()
         e["edited_at"] = edited_at.get(stem, 0)
-        e["flagged"] = stem in flagged
+        for kind, names in marks.items():
+            e[kind] = stem in names
         e["done"] = stem in done
     return entries
 

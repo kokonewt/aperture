@@ -113,8 +113,7 @@ const isWorkView = (v = S.view) => WORK_VIEWS.includes(v) && S.paths.root_ok;
 function visibleItems(view = S.view) {
   const items = S.lists[view] || [];
   if (view === 'exports' && S.exportFilter === 'left') return items.filter(i => !lineupNumber(i.name));
-  if (view === 'develop' && S.developFilter === 'flagged') return items.filter(i => i.flagged);
-  if (view === 'develop' && S.developFilter !== 'all') return items.filter(i => (S.developFilter === 'done') === !!i.done);
+  if (view === 'develop') return S.developFilter === 'all' ? items : items.filter(i => i[S.developFilter]);   // flagged, todo or done
   if (view !== 'edited' || S.filter === 'all') return items;
   const ratio = S.settings.ratio;
   return items.filter(i => (S.filter === 'done') === (i.exported || []).includes(ratio));
@@ -173,16 +172,18 @@ window.addEventListener('pointerdown', e => {
   }, { capture: true, once: true });
 }, true);
 
-/** Run a synchronous DOM update as a view transition (cross-fade + rise), when available. */
+/** Run a synchronous DOM update as a view transition (cross-fade + rise), when available. The browser runs it a moment later: await the result to go on once it has happened. */
 function navigate(update) {
-  if (!document.startViewTransition || reducedMotion.matches || S.overlays.length) { update(); return; }
+  if (!document.startViewTransition || reducedMotion.matches || S.overlays.length) { update(); return null; }
   try {
     const vt = document.startViewTransition(update);
     activeTransition = vt;
     vt.finished.catch(() => {}).finally(() => { if (activeTransition === vt) activeTransition = null; });
     vt.ready.catch(() => {});
+    return vt.updateCallbackDone.catch(() => {});
   } catch (e) {
     update();
+    return null;
   }
 }
 

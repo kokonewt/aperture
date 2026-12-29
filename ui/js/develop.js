@@ -54,8 +54,10 @@ function mountDevelop() {
     return false;
   }
   D.cropBox = cropOverlay();
+  D.maskShape = maskOverlay();
+  D.brushRing = h('div', { class: 'brush-ring hidden' });
   D.msg = h('div', { class: 'stage-msg hidden' });
-  D.root = h('div', { class: 'stage dev-stage' }, D.canvas, D.cropBox, h('div', { class: 'spinner busy' }), D.msg, h('div', { class: 'compare-tag' }, t('dev_before')));
+  D.root = h('div', { class: 'stage dev-stage' + (S.settings.dev_on_white ? ' white' : '') }, D.canvas, D.cropBox, D.maskShape, D.brushRing, h('div', { class: 'spinner busy' }), D.msg, h('div', { class: 'compare-tag' }, t('dev_before')));
   D.cap = h('div', { class: 'caption' });
   bindDevStage(D.root);
   canvas.replaceChildren(D.root, D.cap);
@@ -74,6 +76,7 @@ function leaveDevelop() {
   D.seq++;
   D.path = null;
   D.info = null;
+  D.calming = null;
   releaseFull();
 }
 
@@ -100,7 +103,7 @@ async function openDevelop(item) {
   endTool();
   releaseFull();
   const seq = ++D.seq, current = () => seq === D.seq && D.root;
-  Object.assign(D, { path: item.path, info: null, photo: null, zoom: null, before: false });
+  Object.assign(D, { path: item.path, info: null, photo: null, zoom: null, before: false, calming: null, calmFailed: false });
   D.root.classList.remove('comparing');
   devLoading(true);
   waitPicture(item, current);
@@ -108,6 +111,9 @@ async function openDevelop(item) {
   if (rapid) { await new Promise(r => setTimeout(r, 140)); if (!current()) return; }   // held arrow key: only decode where it stops
   try {
     const { info, photo } = await loadDevelop(item.path);
+    if (!current()) return;
+    const clean = readyClean(item.path, photo, info.edits).catch(() => {});       // (asked for again, and reported, once it is drawn)
+    await Promise.race([clean, new Promise(r => setTimeout(r, 400))]);     // often ready at once: then the noisy picture needn't show first
     if (!current()) return;
     D.info = info;
     D.photo = photo;
@@ -182,7 +188,7 @@ function prefetchDevelop() {
   const i = pool.findIndex(x => x.path === D.path);
   const next = [pool[i + 1], pool[i - 1]].filter(Boolean);
   for (const x of next) new Image().src = x.edited ? x.thumb : stageViewUrl(x.view);
-  call('prefetch_raws', next.filter(x => !D.cache.has(x.path)).map(x => x.path));
+  call('prefetch_raws', next.filter(x => !(D.cache.get(x.path) || {}).clean).map(x => x.path));
 }
 
 // ---------------------------------------------------------------------------
@@ -192,9 +198,9 @@ function drawSoon() {
   if (!D.frame) D.frame = requestAnimationFrame(() => { D.frame = 0; drawDevelop(); });
 }
 
-/** Page colour around the photo, as the shader wants it. */
+/** Colour around the photo (the page's, or white), as the shader wants it. */
 function backdropColor() {
-  const c = getComputedStyle($('#canvas')).backgroundColor.match(/[\d.]+/g).map(Number);
+  const c = getComputedStyle(S.settings.dev_on_white ? D.root : $('#canvas')).backgroundColor.match(/[\d.]+/g).map(Number);
   return c.slice(0, 3).map(v => v / 255);
 }
 
@@ -221,15 +227,27 @@ function developView(e) {
   return { w, h: hgt, x, y, step, fit, dpr, keep, dim: cropping ? 0.7 : 1, outside: backdropColor() };
 }
 
+function toggleWhite() {
+  const on = !S.settings.dev_on_white;
+  setSetting({ dev_on_white: on }, { rerender: false, preview: false });
+  D.root.classList.toggle('white', on);
+  renderDevCaption();
+  drawSoon();
+}
+
 function drawDevelop() {
   if (!D.info || !D.root || !D.engine) return;
   const e = D.before ? { ...D.info.defaults, ...geometryOf(D.edits) } : { ...fullEdits(), ...D.trial };
-  const view = D.view = { ...developView(e), warn: D.warn };
+  const view = D.view = { ...developView(e), warn: D.warn, show: shownMask() };
   if (D.canvas.width !== view.w || D.canvas.height !== view.h) { D.canvas.width = view.w; D.canvas.height = view.h; }
-  if (view.step < 1.9 && !D.tool) loadFull();
-  D.engine.render(view.step < 1.9 && D.full || D.photo, e, view);
+  if (view.step < 1.9 && (!D.tool || D.tool === 'mask')) loadFull();
+  const photo = view.step < 1.9 && D.full || D.photo;
+  wantSubject(e, D.photo, D.full);
+  wantClean(D.edits, D.photo, D.full);
+  D.engine.render(photo, e, view);
   D.root.classList.toggle('zoomed', view.step < view.fit);
   if (D.tool === 'crop') placeCropBox();
+  placeMaskShape();
   if (D.zoomLabel) D.zoomLabel.textContent = view.step < view.fit ? `${Math.round(100 / view.step)}%` : t('dev_fit');
   drawHistogram(D.engine.small(D.photo, e, 256, 'hist'));
 }
@@ -243,15 +261,16 @@ async function loadFull() {
   const seq = D.seq, { path, info } = D;
   devLoading(true);
   try {
-    const pixels = await fetchRaw(path, 'full');
+    const [pixels, clean] = await Promise.all([fetchRaw(path, 'full'), D.edits.ai_denoise ? fetchClean(path, 'full', 'screen').catch(() => null) : null]);
     if (seq !== D.seq) return;
     D.full = D.engine.load(info, 'full', pixels);
+    if (clean) D.engine.setClean(D.full, clean);
     drawSoon();
   } catch (e) {
     if (seq === D.seq) toast(e.message, { kind: 'error' });
   } finally {
     D.loadingFull = false;
-    if (seq === D.seq) devLoading(false);
+    if (seq === D.seq) devLoading(!!D.calming);
     else if (D.view && D.info) drawSoon();       // another photo is open by now and may need its own
   }
 }
@@ -288,8 +307,11 @@ function setBefore(on) {
 
 function bindDevStage(root) {
   root.addEventListener('pointerdown', ev => {
-    if (ev.button !== 0 || !D.info || D.tool === 'crop') return;
+    const middle = ev.button === 1 && D.tool === 'mask';       // moves the photo even with the brush in hand
+    if ((ev.button !== 0 && !middle) || !D.info || D.tool === 'crop') return;
+    if (middle) ev.preventDefault();
     if (D.tool === 'pick') { pickNeutral(photoPoint(ev)); return; }
+    if (brushing() && !middle) { paintMask(ev); return; }
     const from = photoPoint(ev), start = [...D.center], x0 = ev.clientX, y0 = ev.clientY;
     let moved = false;
     root.setPointerCapture(ev.pointerId);
@@ -304,12 +326,14 @@ function bindDevStage(root) {
       root.removeEventListener('pointermove', move);
       root.removeEventListener('pointerup', up);
       root.removeEventListener('pointercancel', up);
-      if (!moved) toggleZoom(from);
+      if (!moved && D.tool !== 'mask') toggleZoom(from);
     };
     root.addEventListener('pointermove', move);
     root.addEventListener('pointerup', up);
     root.addEventListener('pointercancel', up);
   });
+  root.addEventListener('pointermove', ev => { if (D.info && brushing()) sizeBrushRing(ev); });
+  root.addEventListener('pointerleave', () => D.brushRing.classList.add('hidden'));
   root.addEventListener('wheel', ev => {
     if (!D.info || D.tool === 'crop') return;
     ev.preventDefault();
@@ -334,7 +358,7 @@ function renderDevCaption() {
   hold.addEventListener('pointerdown', () => setBefore(true));
   for (const end of ['pointerup', 'pointerleave', 'pointercancel']) hold.addEventListener(end, () => setBefore(false));
   D.zoomLabel = h('span', null, D.zoom && D.view ? `${Math.round(100 / D.view.step)}%` : t('dev_fit'));
-  parts.push(hold, h('button', { class: 'btn ghost dev-zoom', title: t('dev_zoom_tip'), onClick: () => toggleZoom() }, icon('search'), D.zoomLabel));
+  parts.push(hold, h('button', { class: 'btn ghost icon' + (S.settings.dev_on_white ? ' on' : ''), id: 'dev-white', title: `${t('dev_white_tip')} (B)`, onClick: toggleWhite }, icon('surround')), h('button', { class: 'btn ghost dev-zoom', title: t('dev_zoom_tip'), onClick: () => toggleZoom() }, icon('search'), D.zoomLabel));
   D.cap.replaceChildren(...parts);
 }
 
@@ -417,7 +441,10 @@ function flushThumb() {
 }
 
 async function sendThumb(path, info, photo) {
+  if (needsSubject(info.edits) && photo.matte === undefined) await readyMasks(path, info, photo, info.edits).catch(() => {});       // (drawn without that mask)
   const item = devItem(path), edits = info.edits;
+  if (photo.cleaning) await photo.cleaning.catch(() => {});
+  if (photo.gone || !D.engine) return;
   if (!item) return;
   item.edited = Object.keys(edits).length > 0;
   if (!item.edited) item.thumb = item.thumb.replace(/(&v=\d+-\d+)-\d+/, '$1');      // back to the camera's own
@@ -437,7 +464,7 @@ async function sendThumb(path, info, photo) {
 
 function copyEdits() {
   if (!D.info) return;
-  D.clip = lookOf(D.edits);
+  D.clip = structuredClone(lookOf(D.edits));
   toast(t('dev_copied'), { kind: 'info', iconName: 'copy' });
   renderToolbar();
 }
@@ -479,6 +506,7 @@ function startTool(tool) {
   D.toolStart = D.last;
   D.cropAngle = D.edits.angle || 0;
   D.root.classList.add('tool-' + tool);
+  if (tool === 'mask') { Object.assign(D, { mask: Math.max(0, maskList().length - 1), overlay: false, peek: null }); D.brush.mode = 'off'; call('ai_model', 'subject', 'warm'); }
   syncDevPanel();
   drawSoon();
 }
@@ -509,7 +537,7 @@ function pickNeutral([x, y]) {
 function autoDevelop() {
   if (!D.info) return;
   endTool();
-  const base = { ...fullEdits(), vignette: 0 }, next = { ...D.edits };
+  const base = { ...fullEdits(), vignette: 0, masks: [] }, next = { ...D.edits };
   for (const key of LIGHT_KEYS) { delete base[key]; delete next[key]; }
   const light = autoLight(edits => lightLevels(D.engine.small(D.photo, { ...base, ...edits }, 256, 'hist').data));
   for (const [key, v] of Object.entries(light)) if (v) next[key] = v;
@@ -553,9 +581,11 @@ async function storePresets(presets) {
 }
 
 async function savePreset() {
-  const look = lookOf(D.edits), own = ['exposure', 'temp', 'tint'], answer = await promptDialog({ title: t('preset_save_title'), placeholder: t('preset_name'), option: own.some(k => k in look) ? t('preset_own') : null });
+  const look = structuredClone(lookOf(D.edits)), own = ['exposure', 'temp', 'tint'], answer = await promptDialog({ title: t('preset_save_title'), placeholder: t('preset_name'), option: own.some(k => k in look) ? t('preset_own') : null });
   if (!answer) return;
   if (!answer.option) for (const key of own) delete look[key];             // they suit one photo's light, rarely the next one's
+  look.masks = (look.masks || []).filter(m => m.type !== 'brush').map(({ strokes, ...m }) => m);      // what was painted fits this photo only
+  if (!look.masks.length) delete look.masks;
   if (!Object.keys(look).length) { toast(t('preset_empty'), { kind: 'info' }); return; }
   await storePresets([...S.presets.filter(p => p.name !== answer.text), { name: answer.text, edits: look }]);
   toast(t('preset_saved', { name: answer.text }), { iconName: 'bookmark' });
@@ -674,10 +704,11 @@ function placeCropBox() {
 const KNOB = 4;                                  // px, width of a slider's handle (styles.css: .slider)
 
 /** A slider for one edit. The fill starts at the default, and a double-click returns there. Dragging with Shift held moves a
-    fifth as far. The number can be typed, dragged sideways, or stepped with the up and down keys. */
-function editSlider(key, min, max, { label = t('dev_' + key), step = 1, fine = step, digits = 0, log = false, onChange = v => changeEdit(key, v), onStart = null } = {}) {
+    fifth as far. The number can be typed, dragged sideways, or stepped with the up and down keys. value and base: where a
+    slider that doesn't stand for an edit of the same name finds its value and its default. */
+function editSlider(key, min, max, { label = t('dev_' + key), step = 1, fine = step, digits = 0, log = false, cls = key, value = () => editValue(key), base = () => baseValue(key), onChange = v => changeEdit(key, v), onStart = null } = {}) {
   const num = h('input', { class: 'num', type: 'text', spellcheck: 'false' });
-  const input = h('input', { class: 'slider edit ' + key, type: 'range', min: log ? 0 : min, max: log ? 1000 : max, step: log ? 1 : fine, tabIndex: -1 });
+  const input = h('input', { class: 'slider edit ' + cls, type: 'range', min: log ? 0 : min, max: log ? 1000 : max, step: log ? 1 : fine, tabIndex: -1 });
   const track = h('div', { class: 'edit-track' }, input), lo = Number(input.min), hi = Number(input.max);
   const toPos = v => (log ? 1000 * Math.log(v / min) / Math.log(max / min) : v);
   const round = (v, by) => clamp(Number((Math.round(v / by) * by).toFixed(4)), min, max);
@@ -685,7 +716,7 @@ function editSlider(key, min, max, { label = t('dev_' + key), step = 1, fine = s
   const show = v => { const s = v.toFixed(digits); return (min < 0 && Number(s) > 0 ? '+' : '') + s; };
   const pct = p => (p - lo) / (hi - lo) * 100;
   const paint = v => {
-    const a = pct(toPos(v)), b = pct(toPos(baseValue(key)));
+    const a = pct(toPos(v)), b = pct(toPos(base()));
     input.value = toPos(v);
     input.style.setProperty('--a', `${Math.min(a, b)}%`);
     input.style.setProperty('--b', `${Math.max(a, b)}%`);
@@ -718,7 +749,7 @@ function editSlider(key, min, max, { label = t('dev_' + key), step = 1, fine = s
   track.addEventListener('pointerdown', ev => {
     if (ev.button !== 0 || !D.info) return;
     if (onStart) onStart();
-    const box = track.getBoundingClientRect(), room = box.width - KNOB, now = toPos(editValue(key)), x = ev.clientX - box.left - KNOB / 2;
+    const box = track.getBoundingClientRect(), room = box.width - KNOB, now = toPos(value()), x = ev.clientX - box.left - KNOB / 2;
     let from = now;
     if (Math.abs(x - pct(now) / 100 * room) > 7) {        // beside the handle: it comes to the pointer. On it: it stays put until it is dragged.
       from = clamp(lo + x / room * (hi - lo), lo, hi);
@@ -737,7 +768,7 @@ function editSlider(key, min, max, { label = t('dev_' + key), step = 1, fine = s
       stop();
       dragged = true;
       if (onStart) onStart();
-      drag(m, num, toPos(editValue(key)), log ? 1 : step);
+      drag(m, num, toPos(value()), log ? 1 : step);
     };
     const stop = () => { num.removeEventListener('pointermove', start); num.removeEventListener('pointerup', up); num.removeEventListener('pointercancel', stop); };
     const up = () => { stop(); if (!dragged) { num.focus(); num.select(); } };
@@ -749,19 +780,19 @@ function editSlider(key, min, max, { label = t('dev_' + key), step = 1, fine = s
   num.addEventListener('mousedown', ev => { if (document.activeElement !== num) ev.preventDefault(); });     // focus only when it was a click, not a drag
   num.addEventListener('keydown', e => {
     if (e.key === 'Enter') num.blur();
-    if (e.key === 'Escape') { num.value = show(editValue(key)); }
+    if (e.key === 'Escape') { num.value = show(value()); }
     if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && D.info) {
       e.preventDefault();
-      const by = step * (e.shiftKey ? 10 : 1), v = round(editValue(key) + (e.key === 'ArrowUp' ? by : -by), fine);
+      const by = step * (e.shiftKey ? 10 : 1), v = round(value() + (e.key === 'ArrowUp' ? by : -by), fine);
       set(v);
       num.value = show(v);
     }
   });
-  num.addEventListener('change', () => { const v = parseFloat(num.value.replace('\u2212', '-')); if (D.info && Number.isFinite(v)) set(clamp(v, min, max)); else if (D.info) num.value = show(editValue(key)); });
-  num.addEventListener('blur', () => { if (D.info) num.value = show(editValue(key)); });
+  num.addEventListener('change', () => { const v = parseFloat(num.value.replace('\u2212', '-')); if (D.info && Number.isFinite(v)) set(clamp(v, min, max)); else if (D.info) num.value = show(value()); });
+  num.addEventListener('blur', () => { if (D.info) num.value = show(value()); });
   const el = h('div', { class: 'edit-row' }, h('div', { class: 'slider-line' }, h('span', { title: t('dev_reset_tip') }, label), num), track);
-  el.addEventListener('dblclick', e => { if (e.target !== num && D.info) set(baseValue(key)); });
-  el.sync = () => paint(editValue(key));
+  el.addEventListener('dblclick', e => { if (e.target !== num && D.info) set(base()); });
+  el.sync = () => paint(value());
   D.rows[key] = el;
   return el;
 }
@@ -875,8 +906,8 @@ function cropControls() {
 // The panel's groups, and which edits each one holds (for its dot and its reset button).
 const MIX_KEYS = MIX_COLORS.map(c => ['h', 's', 'l'].map(part => `mix_${c}_${part}`));
 const DEV_GROUPS = {
-  light: LIGHT_KEYS, color: ['temp', 'tint', 'vibrance', 'saturation'], effects: ['texture', 'clarity', 'dehaze', 'vignette'],
-  mixer: MIX_KEYS.flat(), curve: ['curve'], detail: ['sharpen', 'nr_luma', 'nr_color', 'lens'],
+  light: LIGHT_KEYS, color: ['temp', 'tint', 'vibrance', 'saturation'], effects: ['texture', 'clarity', 'dehaze', 'vignette', 'grain', 'grain_size'],
+  mixer: MIX_KEYS.flat(), grade: [...GRADE_ZONES.flatMap(zone => ['h', 's', 'l'].map(part => `grade_${zone}_${part}`)), 'grade_blend', 'grade_balance'], curve: ['curve'], detail: ['sharpen', 'ai_denoise', 'nr_luma', 'nr_color', 'lens'],
 };
 D.open = new Set(['light', 'color', 'effects']);
 
@@ -910,6 +941,42 @@ function colorMixer() {
   return [dots, rows];
 }
 
+/** Colour grading: a tint for the shadows, midtones, highlights or the whole picture, picked on a colour wheel. */
+function gradeWheel() {
+  const key = part => `grade_${D.zone}_${part}`, ZONE_NAMES = { s: 'dev_shadows', m: 'grade_mid', h: 'dev_highlights', g: 'grade_all' };
+  D.zone = D.zone || 's';
+  const knob = h('b'), ghosts = GRADE_ZONES.map(zone => h('i', { dataset: { zone } })), wheel = h('div', { class: 'grade-wheel', title: t('grade_tip') }, ghosts, knob);
+  const place = (el, hue, sat) => { const a = hue * Math.PI / 180; el.style.left = `${50 + Math.cos(a) * sat / 2}%`; el.style.top = `${50 - Math.sin(a) * sat / 2}%`; };
+  const zones = segmented(GRADE_ZONES.map(zone => ({ value: zone, label: t(ZONE_NAMES[zone]) })), D.zone, zone => { D.zone = zone; syncDevPanel(); }, 'small');
+  const at = ev => { const r = wheel.getBoundingClientRect(); return [(ev.clientX - r.left - r.width / 2) / r.width * 200, (r.top + r.height / 2 - ev.clientY) / r.height * 200]; };       // percent from the middle, y up
+  const choose = ([x, y]) => {
+    changeEdit(key('h'), Math.round((Math.atan2(y, x) * 180 / Math.PI + 360) % 360));
+    changeEdit(key('s'), Math.round(Math.min(100, Math.hypot(x, y))));
+    for (const row of ['grade_h', 'grade_s', 'gradeWheel']) D.rows[row].sync();
+  };
+  wheel.addEventListener('pointerdown', ev => {
+    if (ev.button !== 0 || !D.info) return;
+    wheel.setPointerCapture(ev.pointerId);
+    const a = editValue(key('h')) * Math.PI / 180, sat = editValue(key('s')), now = [Math.cos(a) * sat, Math.sin(a) * sat];
+    let last = at(ev), p = Math.hypot(last[0] - now[0], last[1] - now[1]) < 14 || ev.shiftKey ? now : last;       // on the knob: it stays put until it is dragged
+    if (p === last) choose(p);
+    const move = m => { const next = at(m), k = m.shiftKey ? 0.2 : 1; p = [p[0] + (next[0] - last[0]) * k, p[1] + (next[1] - last[1]) * k]; last = next; choose(p); };
+    const up = () => { for (const [name, fn] of [['pointermove', move], ['pointerup', up], ['pointercancel', up]]) wheel.removeEventListener(name, fn); commitEdits(); };
+    wheel.addEventListener('pointermove', move);
+    wheel.addEventListener('pointerup', up);
+    wheel.addEventListener('pointercancel', up);
+  });
+  wheel.addEventListener('dblclick', () => { if (!D.info) return; delete D.edits[key('h')]; delete D.edits[key('s')]; drawSoon(); commitEdits(); });
+  wheel.sync = () => {
+    const spot = zone => [editValue(`grade_${zone}_h`), editValue(`grade_${zone}_s`)];
+    place(knob, ...spot(D.zone));
+    for (const ghost of ghosts) { const [hue, sat] = spot(ghost.dataset.zone); ghost.classList.toggle('hidden', !sat || ghost.dataset.zone === D.zone); place(ghost, hue, sat); }
+  };
+  D.rows.gradeWheel = wheel;
+  const part = (name, min, max, label) => editSlider('grade_' + name, min, max, { label, cls: 'grade-' + name, value: () => editValue(key(name)), base: () => 0, onChange: v => { changeEdit(key(name), v); wheel.sync(); } });
+  return [zones, wheel, part('h', 0, 360, t('dev_mix_h')), part('s', 0, 100, t('dev_saturation')), part('l', -100, 100, t('dev_mix_l')), h('div', { class: 'mask-line' }), editSlider('grade_blend', 0, 100), editSlider('grade_balance', -100, 100)];
+}
+
 function developPanel() {
   D.rows = {};
   D.shotFor = null;                              // the new panel's shooting line is still empty
@@ -919,6 +986,16 @@ function developPanel() {
   D.warnLight = corner('light');
   D.shotLine = h('div', { class: 'shot-line' });
   const tool = (name, iconName, title, onClick) => h('button', { class: 'btn', id: 'dev-' + name, title, onClick }, icon(iconName), t('dev_' + name));
+  const maskBody = reveal(false, maskPanel()), masks = tool('masks', 'mask', `${t('dev_masks_tip')} (M)`, () => startTool('mask'));
+  masks.sync = () => {
+    masks.classList.toggle('on', D.tool === 'mask');
+    masks.classList.toggle('changed', !!maskList().length);
+    maskBody.classList.toggle('open', D.tool === 'mask');
+    D.panel.classList.toggle('masking', D.tool === 'mask');
+  };
+  D.rows.masks = masks;
+  const grainSize = editSlider('grain_size', 0, 100), paintSize = grainSize.sync;
+  grainSize.sync = () => { paintSize(); grainSize.classList.toggle('hidden', !D.edits.grain); };
   const cropBody = reveal(false, cropControls()), crop = tool('crop', 'crop', `${t('dev_crop_tip')} (R)`, () => startTool('crop'));
   crop.sync = () => {
     crop.classList.toggle('on', D.tool === 'crop');
@@ -937,14 +1014,15 @@ function developPanel() {
   const sliders = (...keys) => keys.map(k => editSlider(k, -100, 100));
   return h('div', { class: 'insp-inner dev-panel' },
     h('div', { class: 'histo' }, D.histogram, D.warnDark, D.warnLight), D.shotLine,
-    h('div', { class: 'dev-tools' }, tool('auto', 'wand', `${t('dev_auto_tip')} (Ctrl+U)`, autoDevelop), crop, tool('presets', 'bookmark', t('dev_presets_tip'), e => showPresets(e.currentTarget))),
-    cropBody,
+    h('div', { class: 'dev-tools' }, tool('auto', 'wand', `${t('dev_auto_tip')} (Ctrl+U)`, autoDevelop), crop, masks, tool('presets', 'bookmark', t('dev_presets_tip'), e => showPresets(e.currentTarget))),
+    cropBody, maskBody,
     devGroup('light', [editSlider('exposure', -5, 5, { step: 0.05, fine: 0.01, digits: 2 }), sliders(...LIGHT_KEYS.slice(1))]),
     devGroup('color', [editSlider('temp', 2000, 15000, { log: true, step: 50, fine: 10 }), editSlider('tint', -150, 150), sliders('vibrance', 'saturation')], [shot, pick]),
-    devGroup('effects', sliders(...DEV_GROUPS.effects)),
+    devGroup('effects', [sliders('texture', 'clarity', 'dehaze', 'vignette'), editSlider('grain', 0, 100, { onChange: v => { changeEdit('grain', v); grainSize.sync(); } }), grainSize]),
     devGroup('mixer', colorMixer()),
+    devGroup('grade', gradeWheel()),
     devGroup('curve', [curveEditor(), h('div', { class: 'sec-foot' }, t('dev_curve_hint'))]),
-    devGroup('detail', [editSlider('sharpen', 0, 150), editSlider('nr_luma', 0, 100), editSlider('nr_color', 0, 100), lens]),
+    devGroup('detail', [editSlider('sharpen', 0, 150), denoiseControls([editSlider('nr_luma', 0, 100), editSlider('nr_color', 0, 100)]), lens]),
     h('button', { class: 'btn ghost block', id: 'dev-reset', onClick: () => replaceEdits({}) }, icon('undo'), t('dev_reset')));
 }
 
@@ -1007,15 +1085,19 @@ function developKey(e, key, ctrl) {
   if (ctrl && key === 'v') { pasteEdits(); return true; }
   if (ctrl && key === 'u') { autoDevelop(); return true; }
   if (ctrl) return false;
-  if (D.tool && e.key === 'Escape') { endTool(true); return true; }
+  if (D.tool === 'mask' && maskKey(e, key)) return true;
+  if (D.tool && e.key === 'Escape') { endTool(D.tool !== 'mask'); return true; }        // masks stay: undo takes them back
   if (D.tool && e.key === 'Enter') { endTool(); return true; }
   if (key === 'r') { startTool('crop'); return true; }
   if (key === 'w') { startTool('pick'); return true; }
+  if (key === 'm') { startTool('mask'); return true; }
+  if (key === 'b') { toggleWhite(); return true; }
   if (key === 'c') { setBefore(true); return true; }
   if (e.key === '\\') { setBefore(!D.before); return true; }
   if (key === 'j') { toggleWarnings(); return true; }
   if (key === 'p') { flagSelected(e.shiftKey || null); if (e.shiftKey && S.sel.develop.size < 2) moveFocus(1, 0, false); return true; }
   if (key === 'u') { flagSelected(false); return true; }
+  if (key === 't') { toggleTodo(selectedItems('develop').map(i => i.path)); return true; }
   if (e.key === ' ' || e.key === 'Enter') { toggleZoom(); return true; }
   return false;
 }
@@ -1035,16 +1117,17 @@ async function exportDeveloped(items = selectedItems('develop')) {
   if (!begun) return;
   if (begun.busy) { toast(t('busy'), { kind: 'info' }); return; }
   if (begun.error) { toast(t('error_' + begun.error), { kind: 'error' }); return; }
-  const job = D.exporting = { cancelled: false }, outputs = [], failures = [], total = items.length;
+  const job = D.exporting = { cancelled: false }, outputs = [], finished = [], failures = [], total = items.length;
   const read = async path => {
     const info = await call('open_raw', path);
     if (!info || info.error) throw new Error(info ? info.error : '');
-    return { info, pixels: await fetchRaw(path, 'full') };
+    const [pixels, clean] = await Promise.all([fetchRaw(path, 'full'), info.edits.ai_denoise ? fetchClean(path, 'full', 'export') : null]);
+    return { info, pixels, clean };
   };
   let ahead = null;                              // the next photo decodes while this one is being saved
   const progress = (done, name) => { S.task = { kind: 'develop', done: Math.floor(done), total, fraction: done / total, name }; updateExportProgress(); };
   progress(0, items[0].name);
-  if (S.view === 'develop') { renderToolbar(); renderFlagBar(); }
+  if (S.view === 'develop') { renderToolbar(); renderListBar(); }
   try {
     await saving;
     for (let i = 0; i < total && !job.cancelled; i++) {
@@ -1054,15 +1137,18 @@ async function exportDeveloped(items = selectedItems('develop')) {
       try {
         const mine = ahead || read(path);
         ahead = null;
-        const { info, pixels } = await mine;
+        const { info, pixels, clean } = await mine;
         if (i + 1 < total) { ahead = read(items[i + 1].path); ahead.catch(() => {}); }     // (its own turn reports the error)
         progress(i + 0.4, name);
         photo = developEngine().load(info, 'full', pixels);
+        if (clean) D.engine.setClean(photo, clean);
+        await readyMasks(path, info, photo, info.edits);
         const { w, h: hgt, data } = await D.engine.full(photo, fullEdits(info, info.edits), breathe);
         progress(i + 0.5, name);
         const res = await (await fetch(`/developed?t=${S.token}&w=${w}&h=${hgt}&p=${encodeURIComponent(path)}`, { method: 'POST', body: new Blob([data]) })).json();     // (a Blob uploads twice as fast as the array)
         if (res.error) throw new Error(res.error);
         outputs.push(res.path);
+        finished.push(path);
         const item = devItem(path);
         if (item) item.done = true;
       } catch (e) {
@@ -1076,9 +1162,10 @@ async function exportDeveloped(items = selectedItems('develop')) {
     D.exporting = null;
     S.task = null;
     await call('end_develop_export');
-    if (S.view === 'develop') renderFlagBar();
+    if (S.view === 'develop') renderListBar();
   }
   if (S.view === 'develop') { refreshTileStates(); renderToolbar(); }
+  setMarks('todo', finished, false);
   if (outputs.length) toast(tn('dev_exported', outputs.length), { action: { label: t('view'), fn: () => showAndSelect('edited', outputs) } });
   else if (job.cancelled) toast(t('dev_export_stopped'), { kind: 'info' });
   if (failures.length) confirmDialog({ title: tn('n_failed', failures.length), message: failures.slice(0, 8).join('\n'), cancel: null });

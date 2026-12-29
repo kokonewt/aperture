@@ -2,8 +2,8 @@
 
 - Reads a NEF's container directly: embedded JPEG previews, EXIF and Nikon's lens correction data.
 - Decodes the sensor data. Nikon's High Efficiency files go through ticoraw; other NEFs through rawpy.
-- Keeps edits in small "<name>.aperture.json" files next to each NEF, and the flagged photos of a folder in
-  one "aperture-flags.json". The NEF itself is never written.
+- Keeps edits in small "<name>.aperture.json" files next to each NEF, and two short lists per folder: the flagged
+  photos in "aperture-flags.json" and the To Do list in "aperture-todo.json". The NEF itself is never written.
 
 The look (tone, colour, detail, crop) is computed on the graphics card by ui/js/gl.js, for the live
 view and for exports alike, so both always match. numpy, rawpy and ticoraw are imported on first use:
@@ -21,7 +21,7 @@ from pathlib import Path
 from PIL import Image, ImageCms
 
 SIDECAR_SUFFIX = ".aperture.json"
-FLAGS_FILE = "aperture-flags.json"
+MARK_FILES = {"flagged": "aperture-flags.json", "todo": "aperture-todo.json"}
 EXPORT_QUALITY = 95
 HALF_CACHE = 6          # decoded photos kept in memory (~31 MB each)
 
@@ -189,7 +189,7 @@ def exif_fields(path):
 # Sensor data
 # ----------------------------------------------------------------------
 
-class _Sensor:
+class Sensor:
     """An undeveloped photo: the colour mosaic, cropped to the picture, with its levels and colour data."""
 
     def __init__(self, path):
@@ -254,17 +254,17 @@ _half_cache = OrderedDict()                      # (path, mtime) -> (info, pixel
 _half_lock = threading.Lock()
 
 
-def _stamp(path):
+def stamp(path):
     return os.path.normcase(str(path)), os.stat(path).st_mtime_ns
 
 
 def load_half(path):
     """(info, pixels) of a photo for the live view, cached. info describes both sizes; see describe()."""
-    key = _stamp(path)
+    key = stamp(path)
     with _half_lock:
         hit = _half_cache.get(key)
         if hit is None:
-            sensor = _Sensor(path)
+            sensor = Sensor(path)
             pixels = sensor.half()
             scale = 1.0 / (sensor.white - sensor.black)
             most, white = max(sensor.wb), sensor.white
@@ -283,7 +283,7 @@ def load_half(path):
 
 
 def load_full(path):
-    return _Sensor(path).full().tobytes()
+    return Sensor(path).full().tobytes()
 
 
 def describe(path):
@@ -303,9 +303,23 @@ EDIT_RANGES = {
     "blacks": (-100, 100), "temp": (2000, 15000), "tint": (-150, 150), "vibrance": (-100, 100), "saturation": (-100, 100),
     "texture": (-100, 100), "clarity": (-100, 100), "dehaze": (-100, 100), "vignette": (-100, 100),
     "sharpen": (0, 150), "nr_luma": (0, 100), "nr_color": (0, 100), "angle": (-45, 45),
+    "ai_denoise": (1, 100),                              # AI Denoise (denoise.py) at this strength, in place of nr_luma and nr_color; missing = off
     # The colour mixer: hue, saturation and luminance of eight colours (same list in ui/js/gl.js)
     **{f"mix_{color}_{part}": (-100, 100) for color in ("red", "orange", "yellow", "green", "aqua", "blue", "purple", "magenta") for part in "hsl"},
+    # Colour grading: hue, saturation and luminance for shadows, midtones, highlights and the whole picture
+    **{f"grade_{zone}_{part}": limits for zone in "smhg" for part, limits in (("h", (0, 360)), ("s", (0, 100)), ("l", (-100, 100)))},
+    "grade_blend": (0, 100), "grade_balance": (-100, 100), "grain": (0, 100), "grain_size": (0, 100),
 }
+# Masks: where each one is, and what it changes there. Places are measured on the sensor from its centre, in units of its long side.
+_SPOT, _REACH = (-3, 3), (0.002, 3)
+MASK_SHAPES = {
+    "subject": {}, "brush": {},
+    "linear": {"x0": _SPOT, "y0": _SPOT, "x1": _SPOT, "y1": _SPOT},                                  # full effect at 0, none from 1 on
+    "radial": {"x": _SPOT, "y": _SPOT, "rx": _REACH, "ry": _REACH, "angle": (-360, 360), "feather": (0, 100)},
+}
+MASK_VALUES = {"exposure": (-4, 4), **{key: (-100, 100) for key in ("contrast", "highlights", "shadows", "temp", "tint", "saturation", "texture", "clarity", "dehaze")},
+               "white": (0, 100)}                                                                    # same list in ui/js/gl.js
+MASK_MAX, STROKES_MAX, STROKE_POINTS_MAX = 8, 400, 4000
 GEOMETRY_KEYS = ("crop", "angle", "turns", "ratio")      # belong to one photo: never pasted onto others
 
 
@@ -314,7 +328,43 @@ def default_edits(iso):
     stops = 0
     while iso >= 1600 and stops < 7:
         iso, stops = iso / 2, stops + 1
-    return {"sharpen": 40, "nr_luma": min(60, stops * 10), "nr_color": 25 + stops * 5, "lens": True}
+    return {"sharpen": 40, "nr_luma": min(60, stops * 10), "nr_color": 25 + stops * 5, "lens": True, "grade_blend": 50, "grain_size": 25}
+
+
+def _number(value, low, high):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
+        return None
+    return round(min(high, max(low, float(value))), 4)
+
+
+def _normalize_masks(raw):
+    masks = []
+    for mask in raw if isinstance(raw, list) else []:
+        shape = MASK_SHAPES.get(mask.get("type")) if isinstance(mask, dict) and isinstance(mask.get("type"), str) else None
+        if shape is None or len(masks) == MASK_MAX:
+            continue
+        kept = {"type": mask["type"], **{key: _number(mask.get(key), *limits) for key, limits in shape.items()}}
+        if None in kept.values():
+            continue
+        if mask.get("invert") is True:
+            kept["invert"] = True
+        for key, limits in MASK_VALUES.items():
+            value = _number(mask.get(key), *limits)
+            if value:
+                kept[key] = value
+        strokes = []                             # brush: e = erase, r = radius, s = softness, p = x, y, x, y...
+        for stroke in mask["strokes"][:STROKES_MAX] if isinstance(mask.get("strokes"), list) else []:
+            points = stroke.get("p") if isinstance(stroke, dict) else None
+            if not isinstance(points, list) or not 2 <= len(points) <= STROKE_POINTS_MAX * 2 or len(points) % 2:
+                continue
+            clean = {"r": _number(stroke.get("r"), 0.001, 1), "s": _number(stroke.get("s"), 0, 1)}
+            points = [_number(v, *_SPOT) for v in points]
+            if None not in clean.values() and None not in points:
+                strokes.append({**({"e": True} if stroke.get("e") is True else {}), **clean, "p": points})
+        if strokes:
+            kept["strokes"] = strokes
+        masks.append(kept)
+    return masks
 
 
 def normalize_edits(raw):
@@ -323,13 +373,8 @@ def normalize_edits(raw):
     if not isinstance(raw, dict):
         return edits
 
-    def number(value, low, high):
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
-            return None
-        return round(min(high, max(low, float(value))), 4)
-
     for key, (low, high) in EDIT_RANGES.items():
-        value = number(raw.get(key), low, high)
+        value = _number(raw.get(key), low, high)
         if value is not None:
             edits[key] = value
     if ("temp" in edits) != ("tint" in edits):           # one means nothing without the other
@@ -343,14 +388,17 @@ def normalize_edits(raw):
         edits["ratio"] = raw["ratio"]
     curve = raw.get("curve")
     if isinstance(curve, list) and 2 <= len(curve) <= 16:
-        points = [[number(v, 0, 1) for v in p] for p in curve if isinstance(p, (list, tuple)) and len(p) == 2]
+        points = [[_number(v, 0, 1) for v in p] for p in curve if isinstance(p, (list, tuple)) and len(p) == 2]
         if len(points) == len(curve) and all(None not in p for p in points) and all(a[0] < b[0] for a, b in zip(points, points[1:])):
             edits["curve"] = points
     crop = raw.get("crop")
     if isinstance(crop, dict):
-        box = {k: number(crop.get(k), *limits) for k, limits in (("x", (-1, 1)), ("y", (-1, 1)), ("w", (0.01, 1.5)), ("h", (0.01, 1.5)))}
+        box = {k: _number(crop.get(k), *limits) for k, limits in (("x", (-1, 1)), ("y", (-1, 1)), ("w", (0.01, 1.5)), ("h", (0.01, 1.5)))}
         if None not in box.values():
             edits["crop"] = box
+    masks = _normalize_masks(raw.get("masks"))
+    if masks:
+        edits["masks"] = masks
     return edits
 
 
@@ -424,38 +472,38 @@ def save_presets(path, raw):
 
 
 # ----------------------------------------------------------------------
-# Flags: the photos worth keeping, one short list per folder
+# Marks: the photos worth keeping (flagged) and those to work on next (todo), one short list each per folder
 # ----------------------------------------------------------------------
 
-_flags_lock = threading.Lock()
+_marks_lock = threading.Lock()
 
 
-def load_flags(folder):
-    """Flagged photos in a folder, as lower-case names without extension."""
+def load_marks(folder, kind):
+    """Photos of a folder that are "flagged" or "todo", as lower-case names without extension."""
     try:
-        with open(Path(folder) / FLAGS_FILE, encoding="utf-8") as f:
-            return {name.lower() for name in json.load(f)["flagged"]}
+        with open(Path(folder) / MARK_FILES[kind], encoding="utf-8") as f:
+            return {name.lower() for name in json.load(f)[kind]}
     except FileNotFoundError:
         return set()
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
-        raise RawError(f"{FLAGS_FILE} can't be read ({error})") from error
+        raise RawError(f"{MARK_FILES[kind]} can't be read ({error})") from error
 
 
-def set_flags(paths, on):
-    """Flag photos or take their flags away."""
+def set_marks(paths, kind, on):
+    """Put photos on a list (flagged, todo) or take them off."""
     folders = {}
     for path in map(Path, paths):
         folders.setdefault(path.parent, set()).add(path.stem.lower())
-    with _flags_lock:
+    with _marks_lock:
         for folder, names in folders.items():
-            before = load_flags(folder)
+            before = load_marks(folder, kind)
             after = before | names if on else before - names
             if after == before:
                 continue
-            target = folder / FLAGS_FILE
+            target = folder / MARK_FILES[kind]
             partial = target.with_name(target.name + ".part")
             with open(partial, "w", encoding="utf-8") as f:
-                json.dump({"version": 1, "flagged": sorted(after)}, f, indent=1, ensure_ascii=False)
+                json.dump({"version": 1, kind: sorted(after)}, f, indent=1, ensure_ascii=False)
             os.replace(partial, target)
 
 

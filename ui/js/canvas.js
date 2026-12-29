@@ -193,7 +193,7 @@ function showGuide(card) {
 }
 
 // --- the stage keeps its frame between photos so size/ratio changes morph instead of jumping ---
-const stageObserver = new ResizeObserver(() => { cancelPrint(); fitStage(true); });
+const stageObserver = new ResizeObserver(() => { cancelPrint(); fitStage(true); if (S.ui.stage && S.ui.stage.key) schedulePreview(400); });
 
 function ensureStage() {
   const canvas = $('#canvas');
@@ -207,7 +207,7 @@ function ensureStage() {
   const root = h('div', { class: 'stage', title: t('preview_tip') }, frame, busy, msg, tag);
   const cap = h('div', { class: 'caption' });
   canvas.replaceChildren(root, cap);
-  st = S.ui.stage = { root, frame, busy, msg, cap, w: 0, h: 0, key: null, seq: 0, img: null, orig: null, name: '' };
+  st = S.ui.stage = { root, frame, busy, msg, cap, w: 0, h: 0, key: null, px: 0, seq: 0, img: null, orig: null, name: '' };
   root.addEventListener('dblclick', () => { if (st.img && st.img.src && !st.frame.style.visibility) openImageViewer(st.img.src, st.name); });
   stageObserver.observe(root);
   return st;
@@ -362,6 +362,14 @@ function previewKey(kind, paths) {
     s.font_size_bottom, s.font_size_left, s.add_border, s.padding_percent, s.compress]);
 }
 
+/** How long the photo's long side is on this screen, at most: previews at rest are rendered at that size, so they are sharp. */
+function previewPx(st) {
+  const [a, b] = S.settings.ratio.split(':').map(Number), r = st.root.getBoundingClientRect(), pad = r.width < 520 ? 40 : 80;
+  const w = Math.min(Math.max(40, r.width - pad), Math.max(40, r.height - pad) * a / b);
+  return clamp(Math.ceil(Math.max(w, w * b / a) * (window.devicePixelRatio || 1) / 20) * 20, PREVIEW_QUICK, 2000);
+}
+const PREVIEW_QUICK = 1100;                      // px, while a slider moves (app.py: PREVIEW_MAX)
+
 /** The settings that shape a render, sent along so previews never wait for (or race) a save. */
 function renderValues() {
   const { ratio, format, backdrop, postcard, stamped, selected_details, detail_font, font_size_bottom, font_size_left, add_border, padding_percent, compress } = S.settings;
@@ -382,6 +390,21 @@ function scrubSetting(patch) {
   else if (S.ui.stage && isWorkView() && S.mode !== 'info') scrubStage();
 }
 
+/** Put a new rendering of the same photo in place of the one on show, without a cross-fade. */
+async function swapPreview(st, url, current) {
+  const img = new Image();
+  img.src = url;
+  try { await img.decode(); } catch (e) { return false; }
+  if (!current()) return false;
+  st.seq++;             // drops a cross-fade still on its way in
+  img.className = 'preview live';
+  img.alt = '';
+  for (const el of st.frame.querySelectorAll('img.preview')) el.remove();
+  st.frame.prepend(img);
+  st.img = img;
+  return true;
+}
+
 const scrubStage = latest(async () => {
   const st = S.ui.stage;
   if (!st || !isWorkView() || S.mode === 'info') return;
@@ -394,17 +417,10 @@ const scrubStage = latest(async () => {
   const current = () => seq === previewSeq && S.ui.stage === st;
   const res = await call('render_preview', kind, paths, S.title, renderValues());
   if (!current() || !res || res.stale || res.error) return;
-  const img = new Image();
-  img.src = res.url;
-  try { await img.decode(); } catch (e) { return; }
-  if (!current()) return;
-  st.seq++;             // drops a cross-fade still on its way in
+  if (!await swapPreview(st, res.url, current)) return;
   st.key = key;
-  img.className = 'preview live';
-  img.alt = '';
-  for (const el of st.frame.querySelectorAll('img.preview')) el.remove();
-  st.frame.prepend(img);
-  st.img = img;
+  st.px = PREVIEW_QUICK;
+  schedulePreview(260);                          // sharp again as soon as it rests
   // Rounding makes the shape wobble by a pixel between values; only follow real changes.
   if (Math.abs(res.width / res.height / (st.w / st.h) - 1) > 0.005) { st.w = res.width; st.h = res.height; fitStage(true); }
   setCaptionFile(res.name);
@@ -417,17 +433,23 @@ async function updatePreview() {
   const { kind, cur, paths, ok } = previewTarget();
   if (!ok) { stageLoading(false); return; }
   const key = previewKey(kind, paths);
-  if (key === st.key) { stageLoading(false); return; }
+  const px = previewPx(st), sharpen = key === st.key;      // the same picture again, only larger
+  if (sharpen && (st.px >= px || printJob)) { stageLoading(false); return; }
   const seq = ++previewSeq;
-  stageLoading(true);
-  const res = await call('render_preview', kind, paths, S.title, renderValues());
+  if (!sharpen) stageLoading(true);
+  const res = await call('render_preview', kind, paths, S.title, renderValues(), px);
   if (seq !== previewSeq || S.ui.stage !== st || (res && res.stale)) return;
+  if (sharpen) {
+    if (res && !res.error && await swapPreview(st, res.url, () => seq === previewSeq && S.ui.stage === st && st.key === key)) st.px = px;
+    return;
+  }
   if (!res || res.error) {
     stageMessage('alert', t('preview_failed'), res && res.error ? res.error : '');
     setCaptionFile('');
     return;
   }
   st.key = key;
+  st.px = px;
   showInStage(res.url, { width: res.width, height: res.height, name: res.name, original: kind === 'frame' && cur ? stageViewUrl(cur.view) : null });
   setCaptionFile(res.name);
   showTextFit(res.layout);
@@ -458,6 +480,7 @@ function viewGuide(view) {
   const items = S.lists[view] || [];
   if (view === 'develop') {
     const first = visibleItems(view)[0];
+    if (!first && S.developFilter === 'todo') return guideCard({ iconName: 'todo', title: t('todo_none'), lead: t('todo_none_body'), actions: [chooseTodoButton()] });
     return guideCard({
       iconName: 'sliders', title: t('guide_dev_title'), lead: t('guide_dev_lead'),
       steps: [

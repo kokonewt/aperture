@@ -12,6 +12,7 @@ import secrets
 import subprocess
 import sys
 import threading
+import time
 import traceback
 import uuid
 from collections import OrderedDict
@@ -25,15 +26,19 @@ import webview
 from webview.dom import DOMEventHandler
 
 import core
+import denoise
 import raw as rawfile
+import subject
+from models import ModelError
 
 APP_NAME = "Aperture"
-APP_VERSION = "6.3"
+APP_VERSION = "6.4"
 
 UI_DIR = Path(core.resource_path("ui"))
 LOCALES_DIR = Path(core.resource_path("locales"))
 
-PREVIEW_MAX = 1100      # px, long side of live previews
+PREVIEW_MAX = 1100      # px, long side of the photo in live previews while something moves; at rest the page asks for what its screen shows
+PREVIEW_BEST = 2000
 SHEET_MAX = 900         # px, long side of the finished exports shown by the print animation
 RENDER_KEYS = ("ratio", "format", "backdrop", "postcard", "stamped", "selected_details", "detail_font", "font_size_bottom", "font_size_left",
                "add_border", "padding_percent", "compress")   # settings the page may preview before saving
@@ -90,6 +95,8 @@ class MediaServer:
         self.views = LRUBytes(16)
         self.previews = LRUBytes(16)
         self.sheets = LRUBytes(8)     # separate, so a big batch can't push out the canvas preview
+        self.on_screen = None         # the photo AI Denoise is wanted for on screen
+        self.notify = lambda name, payload: None      # sends the page an event; set by Api
         server = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -258,9 +265,13 @@ class MediaServer:
             handler.send_error(404)
             return
         if route == "/raw":                      # sensor pixels for Develop: 16-bit RGB, see raw.describe()
-            full = query.get("s", [""])[0] == "full"
+            full, ai = query.get("s", [""])[0] == "full", query.get("ai", [""])[0]
+            if ai:
+                return self._send_clean(handler, path, full, on_screen=ai == "screen")
             body = rawfile.load_full(path) if full else rawfile.load_half(path)[1]
             return self._send(handler, body, "application/octet-stream")
+        if route == "/subject":                  # where the subject is, when that is already known: see subject.py
+            return self._send(handler, subject.kept(path) or b"", "application/octet-stream")
         version = query.get("v", [""])[0]
         if route == "/thumb":
             px = max(64, min(1024, int(query.get("s", ["360"])[0] or 360)))
@@ -282,8 +293,33 @@ class MediaServer:
             return self._send(handler, body, "image/jpeg", cache=True)
         handler.send_error(404)
 
+    def _send_clean(self, handler, path, full, on_screen):
+        """A photo's pixels without their noise (denoise.py), or JSON: {"error"}, or {"stopped"} when another photo is on
+        screen by now."""
+        told = [time.monotonic()]
+
+        def progress(percent):
+            if on_screen and time.monotonic() - told[0] > 0.2:
+                told[0] = time.monotonic()
+                self.notify("denoise", {"path": str(path), "percent": percent})
+        if on_screen:
+            self.on_screen = str(path)
+        try:
+            pixels = denoise.clean(path, progress, lambda: on_screen and self.on_screen != str(path))
+            if pixels is None:
+                result = {"stopped": True}
+            else:
+                return self._send(handler, (pixels if full else denoise.halved(pixels)).data.cast("B"), "application/octet-stream")
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            raise
+        except Exception as e:                   # onnxruntime has error types of its own
+            traceback.print_exc()
+            result = {"error": str(e)}
+        self._send(handler, json.dumps(result).encode("utf-8"), "application/json; charset=utf-8")
+
     def receive(self, handler):
-        """Pictures developed by the page: /developed (an export, raw RGB) and /drawn (a list thumbnail, JPEG)."""
+        """Pictures developed by the page: /developed (an export, raw RGB), /drawn (a list thumbnail, JPEG) and /subject (a small
+        upright copy, raw RGB, to find the subject in)."""
         url = urlparse(handler.path)
         query = parse_qs(url.query)
         if query.get("t", [""])[0] != self.token:
@@ -304,6 +340,11 @@ class MediaServer:
                     raise rawfile.RawError("the photo folder is not available")
                 width, height = int(query["w"][0]), int(query["h"][0])
                 result["path"] = str(rawfile.save_export(path, body, width, height, core.get_edited_dir()))
+            elif url.path == "/subject":
+                width, height, turns = (int(query[k][0]) for k in ("w", "h", "turns"))
+                if len(body) != width * height * 3:
+                    raise ValueError("incomplete picture data")
+                return self._send(handler, subject.look(path, body, width, height, turns), "application/octet-stream")
             elif url.path == "/drawn" and body[:2] == b"\xff\xd8":
                 target = self.developed_thumb(path)
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -315,7 +356,12 @@ class MediaServer:
             else:
                 handler.send_error(404)
                 return
-        except (rawfile.RawError, OSError, KeyError, ValueError) as e:
+        except (rawfile.RawError, ModelError, OSError, KeyError, ValueError) as e:
+            traceback.print_exc()
+            result = {"error": str(e)}
+        except Exception as e:                   # onnxruntime has error types of its own
+            if url.path != "/subject":
+                raise
             traceback.print_exc()
             result = {"error": str(e)}
         self._send(handler, json.dumps(result).encode("utf-8"), "application/json; charset=utf-8")
@@ -373,6 +419,7 @@ class Api:
 
     def __init__(self, server, settings):
         self._server = server
+        server.notify = self._emit
         self._settings = settings
         self._settings_lock = threading.RLock()
         self._window = None
@@ -381,10 +428,13 @@ class Api:
         self._task_lock = threading.Lock()
         self._cancel = threading.Event()
         self._dropped = []
+        self._model_cancel = {}                  # name -> Event, for the AI models being downloaded
         self._preview_lock = threading.Lock()   # one preview render at a time...
         self._preview_gen = 0                   # ...and only the newest request is rendered
         self._preview_gen_lock = threading.Lock()
-        self._prefetch_queue = []                # photos to decode ahead (next/previous)
+        self._prefetch_queue = []                # (photo to decode ahead, whether to take its noise out as well)
+        self._prefetch_gen = 0                   # counts the requests, so that slow work for an older one can stop
+        self._preview_px = PREVIEW_MAX           # size of the last preview at rest, for decoding ahead
         self._prefetch_cv = threading.Condition()
         threading.Thread(target=self._prefetch_worker, daemon=True, name="prefetch").start()
         self._normal_geometry = None
@@ -430,7 +480,7 @@ class Api:
             if exported is not None:
                 item["exported"] = exported.get(e["stem"], [])
             if "edited_at" in e:                 # a RAW file
-                item.update(edited=bool(e["edited_at"]), done=e["done"], flagged=e["flagged"],
+                item.update(edited=bool(e["edited_at"]), done=e["done"], flagged=e["flagged"], todo=e["todo"],
                             thumb=self._server.raw_thumb_url(e["path"], e["mtime"], e["size"], e["edited_at"]))
             items.append(item)
         return items
@@ -658,7 +708,8 @@ class Api:
             removed = len(gone)
             for p in gone:
                 self._server.developed_thumb(p).unlink(missing_ok=True)
-            self.set_flags(gone, False)          # the camera reuses numbers: a new photo mustn't inherit an old flag
+            for kind in rawfile.MARK_FILES:      # the camera reuses numbers: a new photo mustn't inherit an old flag
+                self.set_marks(kind, gone, False)
         return {"ok": ok, "removed": removed, "failures": failures}
 
     # --- develop (RAW) ----------------------------------------------------
@@ -672,7 +723,9 @@ class Api:
     def prefetch_raws(self, paths):
         """Decode the photos the user is likely to open next."""
         with self._prefetch_cv:
-            self._prefetch_queue = [p for p in (paths or [])[:3] if isinstance(p, str)]
+            paths = [p for p in (paths or [])[:3] if isinstance(p, str)]
+            self._prefetch_queue = [(p, False) for p in paths] + [(p, True) for p in paths[:1]]      # (slow: only the likeliest one)
+            self._prefetch_gen += 1
             self._prefetch_cv.notify()
 
     def save_edits(self, path, edits):
@@ -686,9 +739,10 @@ class Api:
         except OSError as e:
             return {"error": str(e)}
 
-    def set_flags(self, paths, on):
+    def set_marks(self, kind, paths, on):
+        """kind: "flagged" or "todo"."""
         try:
-            rawfile.set_flags([p for p in paths or [] if core.is_raw(p)], bool(on))
+            rawfile.set_marks([p for p in paths or [] if core.is_raw(p)], kind, bool(on))
             return {"ok": True}
         except (rawfile.RawError, OSError) as e:
             return {"error": str(e)}
@@ -708,6 +762,40 @@ class Api:
             except (rawfile.RawError, OSError) as e:
                 failures.append(f"{Path(path).name}: {e}")
         return {"failures": failures}
+
+    def ai_model(self, name, action="state"):
+        """The models behind subject masks and AI Denoise. name: "subject" or "denoise". action: "state", "download" (progress
+        follows as "model" events), "cancel" or "warm" (load it, so that the first result comes quickly)."""
+        model = {"subject": subject, "denoise": denoise}[name].MODEL
+        if action == "download" and name not in self._model_cancel and not model.ready:
+            cancel = self._model_cancel[name] = threading.Event()
+
+            def progress(done, total):
+                if done * 100 // total != progress.last:
+                    progress.last = done * 100 // total
+                    self._emit("model", {"name": name, "percent": progress.last})
+            progress.last = -1
+
+            def work():
+                result = {"name": name, "done": True}
+                try:
+                    result["ok"] = model.download(progress, cancel.is_set)
+                except Exception as e:           # no connection, a full disk, a damaged download
+                    traceback.print_exc()
+                    result["error"] = str(e)
+                del self._model_cancel[name]
+                self._emit("model", result)
+            threading.Thread(target=work, daemon=True, name=f"{name}-download").start()
+        elif action == "cancel" and name in self._model_cancel:
+            self._model_cancel[name].set()
+        elif action == "warm" and model.ready:
+            def warm():
+                try:
+                    model.warm_up()
+                except Exception as e:           # reported when a result is asked for
+                    core.debug(f"{model.file}: {e}")
+            threading.Thread(target=warm, daemon=True, name=f"{name}-warm").start()
+        return {"ready": model.ready, "downloading": name in self._model_cancel, "mb": round(model.size / 1e6)}
 
     def begin_develop_export(self):
         """Exports are drawn by the page; claiming the task slot keeps imports out and the window open meanwhile."""
@@ -734,8 +822,8 @@ class Api:
                 settings = core.normalize_settings({**settings, **{k: overrides[k] for k in RENDER_KEYS if k in overrides}})
             return core.build_render_settings(settings, title=title)
 
-    def render_preview(self, kind, paths, title="", overrides=None):
-        """Render a live preview. Requests superseded while waiting return {"stale": True}.
+    def render_preview(self, kind, paths, title="", overrides=None, px=0):
+        """Render a live preview, px long (0: the quick size). Requests superseded while waiting return {"stale": True}.
 
         pywebview runs each call on its own thread, so holding an arrow key would otherwise
         render every photo passed over, all at once, fighting for the CPU.
@@ -746,7 +834,9 @@ class Api:
         with self._preview_lock:
             if gen != self._preview_gen:
                 return {"stale": True}
-            return self._render_preview(kind, paths, title, overrides)
+            if px:
+                px = self._preview_px = max(PREVIEW_MAX, min(PREVIEW_BEST, int(px)))
+            return self._render_preview(kind, paths, title, overrides, px or PREVIEW_MAX)
 
     def render_sample(self, path, title="", overrides=None):
         """Preview for the Settings page; unlike render_preview it never supersedes other requests."""
@@ -757,7 +847,8 @@ class Api:
     def prefetch_previews(self, paths):
         """Decode photos the user is likely to look at next into the preview source cache."""
         with self._prefetch_cv:
-            self._prefetch_queue = [p for p in (paths or [])[:4] if isinstance(p, str)]
+            self._prefetch_queue = [(p, False) for p in (paths or [])[:4] if isinstance(p, str)]
+            self._prefetch_gen += 1
             self._prefetch_cv.notify()
 
     def _prefetch_worker(self):
@@ -765,18 +856,21 @@ class Api:
             with self._prefetch_cv:
                 while not self._prefetch_queue:
                     self._prefetch_cv.wait()
-                path = self._prefetch_queue.pop(0)
+                (path, clean), gen = self._prefetch_queue.pop(0), self._prefetch_gen
             if self._preview_lock.locked():      # a live preview is rendering: let it have the CPU
                 threading.Event().wait(0.05)
             try:
-                if core.is_raw(path):
+                if clean:
+                    if denoise.MODEL.ready and rawfile.load_edits(path).get("ai_denoise"):
+                        denoise.clean(path, cancelled=lambda: gen != self._prefetch_gen and self._server.on_screen != path)
+                elif core.is_raw(path):
                     rawfile.load_half(path)
                 elif Path(path).is_file():
-                    core.load_preview_source(path, PREVIEW_MAX)
+                    core.load_preview_source(path, self._preview_px)
             except Exception as e:
                 core.debug(f"prefetch failed for {path}: {e}")
 
-    def _render_preview(self, kind, paths, title, overrides=None):
+    def _render_preview(self, kind, paths, title, overrides=None, px=PREVIEW_MAX):
         paths = [Path(p) for p in paths or [] if Path(p).is_file()]
         if not paths or (kind == "stitch" and len(paths) < 2):
             return None
@@ -784,13 +878,13 @@ class Api:
         layout = {}
         try:
             if kind == "stitch":
-                image, out_path = core.render_stitch(paths, settings, max_size=PREVIEW_MAX // 2 + 200)
+                image, out_path = core.render_stitch(paths, settings, max_size=PREVIEW_MAX // 2 + 200 if px == PREVIEW_MAX else min(px, 1400))
             else:
-                image, out_path = core.render_ratio_image(paths[0], settings, max_size=PREVIEW_MAX, layout=layout)
+                image, out_path = core.render_ratio_image(paths[0], settings, max_size=px, layout=layout)
         except Exception as e:
             return {"error": str(e)}
         key = uuid.uuid4().hex
-        self._server.previews.put(key, core.encode_jpeg(image, quality=88))
+        self._server.previews.put(key, core.encode_jpeg(image, quality=88 if px == PREVIEW_MAX else 93))
         return {"url": self._server.preview_url(key), "width": image.width, "height": image.height,
                 "name": out_path.name, "layout": layout}
 
