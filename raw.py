@@ -2,7 +2,8 @@
 
 - Reads a NEF's container directly: embedded JPEG previews, EXIF and Nikon's lens correction data.
 - Decodes the sensor data. Nikon's High Efficiency files go through ticoraw; other NEFs through rawpy.
-- Keeps edits in small "<name>.aperture.json" files next to each NEF. The NEF itself is never written.
+- Keeps edits in small "<name>.aperture.json" files next to each NEF, and the flagged photos of a folder in
+  one "aperture-flags.json". The NEF itself is never written.
 
 The look (tone, colour, detail, crop) is computed on the graphics card by ui/js/gl.js, for the live
 view and for exports alike, so both always match. numpy, rawpy and ticoraw are imported on first use:
@@ -20,6 +21,7 @@ from pathlib import Path
 from PIL import Image, ImageCms
 
 SIDECAR_SUFFIX = ".aperture.json"
+FLAGS_FILE = "aperture-flags.json"
 EXPORT_QUALITY = 95
 HALF_CACHE = 6          # decoded photos kept in memory (~31 MB each)
 
@@ -299,7 +301,10 @@ def describe(path):
 EDIT_RANGES = {
     "exposure": (-5, 5), "contrast": (-100, 100), "highlights": (-100, 100), "shadows": (-100, 100), "whites": (-100, 100),
     "blacks": (-100, 100), "temp": (2000, 15000), "tint": (-150, 150), "vibrance": (-100, 100), "saturation": (-100, 100),
+    "texture": (-100, 100), "clarity": (-100, 100), "dehaze": (-100, 100), "vignette": (-100, 100),
     "sharpen": (0, 150), "nr_luma": (0, 100), "nr_color": (0, 100), "angle": (-45, 45),
+    # The colour mixer: hue, saturation and luminance of eight colours (same list in ui/js/gl.js)
+    **{f"mix_{color}_{part}": (-100, 100) for color in ("red", "orange", "yellow", "green", "aqua", "blue", "purple", "magenta") for part in "hsl"},
 }
 GEOMETRY_KEYS = ("crop", "angle", "turns", "ratio")      # belong to one photo: never pasted onto others
 
@@ -378,10 +383,80 @@ def save_edits(path, edits):
     return edits
 
 
-def paste_edits(path, edits):
-    """Give a photo another one's edits, keeping its own crop and rotation."""
-    kept = {k: v for k, v in load_edits(path).items() if k in GEOMETRY_KEYS}
-    return save_edits(path, {**{k: v for k, v in normalize_edits(edits).items() if k not in GEOMETRY_KEYS}, **kept})
+def look_of(edits):
+    """The part of some edits that can go onto other photos: everything but crop and rotation."""
+    return {k: v for k, v in normalize_edits(edits).items() if k not in GEOMETRY_KEYS}
+
+
+def paste_edits(path, edits, merge=False):
+    """Give a photo another one's edits, keeping its own crop and rotation. merge: also keep whatever edits doesn't mention."""
+    kept = {k: v for k, v in load_edits(path).items() if merge or k in GEOMETRY_KEYS}
+    return save_edits(path, {**kept, **look_of(edits)})
+
+
+def load_presets(path):
+    """Saved looks: [{"name", "edits"}]. They have a file of their own because older versions drop settings they don't know."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return normalize_presets(json.load(f)["presets"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+
+def normalize_presets(raw):
+    presets = []
+    for preset in raw if isinstance(raw, list) else []:
+        name = str(preset.get("name") or "").strip()[:60] if isinstance(preset, dict) else ""
+        look = look_of(preset.get("edits")) if name else {}
+        if look and name not in [p["name"] for p in presets]:
+            presets.append({"name": name, "edits": look})
+    return presets
+
+
+def save_presets(path, raw):
+    presets, path = normalize_presets(raw), Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(path.name + ".part")
+    with open(partial, "w", encoding="utf-8") as f:
+        json.dump({"version": 1, "presets": presets}, f, indent=1, ensure_ascii=False)
+    os.replace(partial, path)
+    return presets
+
+
+# ----------------------------------------------------------------------
+# Flags: the photos worth keeping, one short list per folder
+# ----------------------------------------------------------------------
+
+_flags_lock = threading.Lock()
+
+
+def load_flags(folder):
+    """Flagged photos in a folder, as lower-case names without extension."""
+    try:
+        with open(Path(folder) / FLAGS_FILE, encoding="utf-8") as f:
+            return {name.lower() for name in json.load(f)["flagged"]}
+    except FileNotFoundError:
+        return set()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        raise RawError(f"{FLAGS_FILE} can't be read ({error})") from error
+
+
+def set_flags(paths, on):
+    """Flag photos or take their flags away."""
+    folders = {}
+    for path in map(Path, paths):
+        folders.setdefault(path.parent, set()).add(path.stem.lower())
+    with _flags_lock:
+        for folder, names in folders.items():
+            before = load_flags(folder)
+            after = before | names if on else before - names
+            if after == before:
+                continue
+            target = folder / FLAGS_FILE
+            partial = target.with_name(target.name + ".part")
+            with open(partial, "w", encoding="utf-8") as f:
+                json.dump({"version": 1, "flagged": sorted(after)}, f, indent=1, ensure_ascii=False)
+            os.replace(partial, target)
 
 
 # ----------------------------------------------------------------------

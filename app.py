@@ -28,7 +28,7 @@ import core
 import raw as rawfile
 
 APP_NAME = "Aperture"
-APP_VERSION = "6.2"
+APP_VERSION = "6.3"
 
 UI_DIR = Path(core.resource_path("ui"))
 LOCALES_DIR = Path(core.resource_path("locales"))
@@ -430,7 +430,7 @@ class Api:
             if exported is not None:
                 item["exported"] = exported.get(e["stem"], [])
             if "edited_at" in e:                 # a RAW file
-                item.update(edited=bool(e["edited_at"]), done=e["done"],
+                item.update(edited=bool(e["edited_at"]), done=e["done"], flagged=e["flagged"],
                             thumb=self._server.raw_thumb_url(e["path"], e["mtime"], e["size"], e["edited_at"]))
             items.append(item)
         return items
@@ -484,6 +484,7 @@ class Api:
             "formats": list(core.FORMAT_SUFFIXES),
             "postcards": list(core.formats.POSTCARDS),
             "detail_keys": core.DETAIL_KEYS,
+            "presets": rawfile.load_presets(core.SETTINGS_DIR / "presets.json"),
             "token": self._server.token,
             "busy": self._task,
             "dropped": self._dropped,
@@ -657,6 +658,7 @@ class Api:
             removed = len(gone)
             for p in gone:
                 self._server.developed_thumb(p).unlink(missing_ok=True)
+            self.set_flags(gone, False)          # the camera reuses numbers: a new photo mustn't inherit an old flag
         return {"ok": ok, "removed": removed, "failures": failures}
 
     # --- develop (RAW) ----------------------------------------------------
@@ -684,12 +686,25 @@ class Api:
         except OSError as e:
             return {"error": str(e)}
 
-    def paste_edits(self, paths, edits):
-        """Give several photos the same edits (each keeps its own crop)."""
+    def set_flags(self, paths, on):
+        try:
+            rawfile.set_flags([p for p in paths or [] if core.is_raw(p)], bool(on))
+            return {"ok": True}
+        except (rawfile.RawError, OSError) as e:
+            return {"error": str(e)}
+
+    def save_presets(self, presets):
+        try:
+            return {"presets": rawfile.save_presets(core.SETTINGS_DIR / "presets.json", presets)}
+        except OSError as e:
+            return {"error": str(e)}
+
+    def paste_edits(self, paths, edits, merge=False):
+        """Give several photos the same edits (each keeps its own crop). merge: only change what the edits mention (presets)."""
         failures = []
         for path in paths or []:
             try:
-                rawfile.paste_edits(path, edits)
+                rawfile.paste_edits(path, edits, bool(merge))
             except (rawfile.RawError, OSError) as e:
                 failures.append(f"{Path(path).name}: {e}")
         return {"failures": failures}

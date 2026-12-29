@@ -79,9 +79,11 @@ function renderPanel() {
     ], S.filter, v => { S.filter = v; renderPanelBody(); renderPanelFoot(); if (!S.sel[view].size) renderCanvas(); }, 'small') : null,
     view === 'develop' && items.length ? segmented([
       { value: 'all', label: t('filter_all') },
+      { value: 'flagged', icon: 'flag', label: h('span', { class: 'flag-count' }), title: t('filter_flagged') },
       { value: 'todo', label: t('filter_todo'), title: t('dev_todo_tip') },
-      { value: 'done', label: t('filter_done'), title: t('dev_done_tip') },
-    ], S.developFilter, v => { S.developFilter = v; renderPanelBody(); renderPanelFoot(); if (!S.sel[view].size) renderCanvas(); }, 'small') : null,
+      { value: 'done', label: t('filter_done_short'), title: t('dev_done_tip') },
+    ], S.developFilter, setDevelopFilter, 'small four') : null,
+    view === 'develop' && items.length ? h('div', { class: 'flag-bar' }) : null,
     view === 'exports' && items.length ? segmented([
       { value: 'all', label: t('filter_all') },
       { value: 'left', label: t('filter_left'), title: t('filter_left_tip') },
@@ -103,6 +105,7 @@ function renderPanel() {
   const foot = h('div', { class: 'panel-foot' });
   S.ui.panelBody = body; S.ui.panelFoot = foot;
   inner.replaceChildren(head, body, foot);
+  if (view === 'develop') renderFlagBar();
   renderPanelBody(true);
   renderPanelFoot();
 }
@@ -247,6 +250,9 @@ function renderPanelEmpty(view) {
   if (view === 'exports' && (S.lists.exports || []).length) {
     return h('div', { class: 'panel-empty' }, icon('checkCircle'), h('div', { class: 't1' }, t('lineup_all_in')), h('div', { class: 't2' }, t('lineup_all_in_body')));
   }
+  if (view === 'develop' && S.developFilter === 'flagged' && (S.lists.develop || []).length) {
+    return h('div', { class: 'panel-empty' }, icon('flag'), h('div', { class: 't1' }, t('flag_none')), h('div', { class: 't2' }, t('flag_none_body')));
+  }
   if (view === 'develop' && S.developFilter !== 'all' && (S.lists.develop || []).length) {
     const todo = S.developFilter === 'todo';
     return h('div', { class: 'panel-empty' }, icon('checkCircle'), h('div', { class: 't1' }, t(todo ? 'empty_todo_title' : 'dev_none_done')), h('div', { class: 't2' }, t(todo ? 'dev_all_done' : 'dev_none_done_body')));
@@ -278,6 +284,7 @@ function makeTile(item, view) {
     tile.classList.add('broken');
   });
   if (view === 'exports') { tile._pick = h('button', { class: 'pick' }); tile.append(tile._pick); }
+  if (view === 'develop') { tile._flag = h('button', { class: 'flag' }, icon('flag')); tile.append(tile._flag); }
   img.src = item.thumb;
   tile._img = img;
   tile._thumb = item.thumb;
@@ -302,6 +309,11 @@ function updateTile(tile, item, view, curPath = (currentItem(view) || {}).path) 
       tile._pick.replaceChildren(n ? String(n) : icon('plus'));
     }
   }
+  if (tile._flag && tile._flagged !== !!item.flagged) {
+    tile._flagged = !!item.flagged;
+    tile.classList.toggle('flagged', tile._flagged);
+    tile._flag.title = `${t(tile._flagged ? 'unflag' : 'flag')} (P)`;
+  }
   // Badges don't depend on the selection: rebuild them only when what they show changes.
   const sig = `${(item.exported || []).join(',')}|${S.settings.ratio}|${item.edited}|${item.done}|${S.settings.app_language}`;
   if (tile._badgeSig === sig) return;
@@ -321,6 +333,88 @@ function refreshTileStates() {
 }
 
 // ---------------------------------------------------------------------------
+// Flags (Develop): mark the photos worth keeping, then export them all at once
+// ---------------------------------------------------------------------------
+/** Show some of the photos. Those that drop out of the list are deselected, so an export never includes a photo you can't see. */
+function setDevelopFilter(value) {
+  S.developFilter = value;
+  renderFlagBar();
+  renderPanelBody();
+  const sel = S.sel.develop, shown = new Set(visibleItems('develop').map(i => i.path)), gone = [...sel].filter(p => !shown.has(p));
+  for (const p of gone) sel.delete(p);
+  if (gone.length || !sel.size) selectionChanged(); else renderPanelFoot();
+}
+
+const flaggedItems = () => (S.lists.develop || []).filter(i => i.flagged);
+const allFlagged = paths => { const on = new Set(flaggedItems().map(i => i.path)); return paths.every(p => on.has(p)); };
+
+let flagging = Promise.resolve();                // one change at a time, in order
+function setFlags(paths, on) {
+  const wanted = new Set(paths), items = (S.lists.develop || []).filter(i => wanted.has(i.path) && !!i.flagged !== on);
+  if (!items.length) return flagging;
+  for (const i of items) i.flagged = on;
+  flagsChanged();
+  flagging = flagging.then(async () => {
+    const res = await call('set_flags', items.map(i => i.path), on);
+    if (res && !res.error) return;
+    for (const i of items) i.flagged = !on;
+    flagsChanged();
+    if (res) toast(t('flag_failed', { msg: res.error }), { kind: 'error' });
+  });
+  return flagging;
+}
+
+function flagsChanged() {
+  if (S.view !== 'develop') return;
+  refreshTileStates();
+  renderFlagBar();
+  if (S.developFilter === 'flagged') {
+    // A photo that just lost its flag leaves this list: go on with the one after it.
+    const before = S.ui.grid ? S.ui.grid.items : [], shown = new Set(visibleItems().map(i => i.path)), sel = S.sel.develop, gone = [...sel].filter(p => !shown.has(p));
+    renderPanelBody();
+    if (gone.length) {
+      const last = Math.max(...gone.map(p => before.findIndex(i => i.path === p))), next = before.slice(last + 1).find(i => shown.has(i.path)) || [...before].reverse().find(i => shown.has(i.path));
+      for (const p of gone) sel.delete(p);
+      if (next && !sel.size) { sel.add(next.path); S.focus.develop = S.anchor.develop = next.path; }
+      selectionChanged();
+      return;
+    }
+  }
+  renderPanelFoot();
+  if (D.root && currentItem()) renderDevCaption();
+}
+
+/** The number on the Flagged filter and, while it is on, the button that exports them all. */
+function renderFlagBar() {
+  const bar = $('.flag-bar', S.ui.panelBody ? S.ui.panelBody.parentElement : document), n = flaggedItems().length;
+  if (!bar) return;
+  $('.flag-count', bar.parentElement).textContent = n || '';
+  bar.classList.toggle('hidden', S.developFilter !== 'flagged' || !n);
+  fill(bar, h('button', { class: 'btn primary', id: 'export-flagged', disabled: !!S.task, title: `${t('dev_export_tip')} (Ctrl+Shift+E)`, onClick: () => exportFlagged() }, icon('share'), tn('flag_export_n', n)),
+    h('button', { class: 'btn ghost icon', title: t('flag_clear'), onClick: clearFlags }, icon('x')));
+}
+
+function clearFlags() {
+  const paths = flaggedItems().map(i => i.path);
+  setFlags(paths, false);
+  toast(tn('flag_cleared', paths.length), { kind: 'info', iconName: 'flag', action: { label: t('undo'), fn: () => setFlags(paths, true) } });
+}
+
+/** Export every flagged photo; those already in Edited only when asked to. */
+async function exportFlagged() {
+  const all = flaggedItems(), fresh = all.filter(i => !i.done), n = all.length - fresh.length;
+  if (!all.length) { toast(t('flag_none') + ' ' + t('flag_none_body'), { kind: 'info', iconName: 'flag' }); return; }
+  if (S.task) { toast(t('busy'), { kind: 'info' }); return; }
+  let items = all;
+  if (n) {
+    const answer = await confirmDialog({ title: tn('flag_done_title', n), message: t('flag_done_msg'), confirm: fresh.length ? t('flag_export_new', { n: fresh.length }) : t('flag_export_again'), alt: fresh.length ? t('flag_export_all', { n: all.length }) : null });
+    if (!answer) return;
+    if (answer !== 'alt' && fresh.length) items = fresh;
+  }
+  exportDeveloped(items);
+}
+
+// ---------------------------------------------------------------------------
 // Selection
 // ---------------------------------------------------------------------------
 const tileFromEvent = e => e.target.closest('.tile');
@@ -328,6 +422,7 @@ const tileFromEvent = e => e.target.closest('.tile');
 async function onGridClick(e) {
   const tile = tileFromEvent(e);
   if (tile && e.target.closest('.pick')) { togglePicked([tile._item.name]); return; }
+  if (tile && e.target.closest('.flag')) { tile._flag.blur(); setFlags([tile._item.path], !tile._item.flagged); return; }
   const mods = { shiftKey: e.shiftKey, ctrlKey: e.ctrlKey, metaKey: e.metaKey };
   if (!tile && (e.ctrlKey || e.shiftKey)) return;
   if (!tile && !e.target.closest('.grid')) return;   // clicks on the empty state
@@ -368,6 +463,7 @@ function onGridContext(e) {
   const paths = [...S.sel[view]];
   const items = [
     ...(view === 'develop' ? [
+      { label: t(allFlagged(paths) ? 'unflag' : 'flag'), icon: 'flag', action: () => { setFlags(paths, !allFlagged(paths)); } },
       { label: t('dev_copy'), icon: 'copy', disabled: !D.info, action: copyEdits },
       { label: tn('dev_paste_n', paths.length), icon: 'paste', disabled: !D.info || !D.clip, action: () => { pasteEdits(); } },
       'sep',

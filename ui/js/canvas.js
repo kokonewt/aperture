@@ -464,7 +464,8 @@ function viewGuide(view) {
         step(1, 'active', t('guide_dev_1'), [t('guide_dev_1d'), ' ', kbd('\u2190 \u2192')],
           first ? [h('button', { class: 'btn primary', onClick: () => { selectPaths([first.path]); revealPath(first.path); } }, t('guide_start_first'))] : null),
         step(2, '', t('guide_dev_2'), [t('guide_dev_2d'), ' ', kbd('Ctrl+C'), ' ', kbd('Ctrl+V')]),
-        step(3, '', t('guide_export'), [t('guide_dev_3d'), ' ', kbd('Ctrl+Enter')]),
+        step(3, '', t('guide_dev_3'), [t('guide_dev_3d'), ' ', kbd('P')]),
+        step(4, '', t('guide_export'), [t('guide_dev_4d'), ' ', kbd('Ctrl+Enter'), ' ', t('guide_dev_4e'), ' ', kbd('Ctrl+Shift+E')]),
       ],
     });
   }

@@ -2,12 +2,14 @@
 /* The RAW developer: turns sensor values into a finished picture with WebGL2.
 
    One pipeline serves the live view, thumbnails and exports, so they always match. Per photo, load()
-   linearises the pixels and measures local brightness. Each render() then runs:
+   linearises the pixels and measures local brightness and haze. Each render() then runs:
 
      geometry   crop, rotation, lens correction, camera colours -> linear Rec. 2020; alpha = local brightness (log2)
      denoise    edge-aware wavelet passes (skipped at 0)
      sharpen    unsharp mask on brightness (skipped at 0)
-     finish     white balance, exposure, highlights/shadows, tone curve, vibrance/saturation -> sRGB
+     around     finer local brightness and haze, for texture and dehaze (skipped at 0)
+     finish     dehaze, white balance, exposure, highlights/shadows, clarity, texture, vignette, tone curve,
+                vibrance/saturation, colour mixer -> sRGB
 
    Geometry and detail are kept between renders, so dragging a tone slider only repeats the last step.
 
@@ -16,6 +18,7 @@
    covering step photo pixels. */
 
 const REC2020_FROM_SRGB = [0.627404, 0.329283, 0.043313, 0.069097, 0.919540, 0.011362, 0.016391, 0.088013, 0.895595];
+const MIX_COLORS = ['red', 'orange', 'yellow', 'green', 'aqua', 'blue', 'purple', 'magenta'];     // the colour mixer (same list in raw.py)
 const XYZ_FROM_REC2020 = [0.636958, 0.144617, 0.168881, 0.262700, 0.677998, 0.059302, 0, 0.028073, 1.060985];
 
 // 3x3 matrices are plain row-major arrays.
@@ -164,6 +167,24 @@ precision highp float; precision highp int; precision highp sampler2D; precision
 const vec3 LUMA = vec3(.2627, .678, .0593);
 `;
 
+// Shared by the steps that look something up on the sensor for each output pixel.
+const GLSL_PLACE = `uniform sampler2D uImage; uniform vec2 uOrigin, uPhoto, uAngle; uniform float uStep; uniform int uTurns;
+uniform bool uLens; uniform vec4 uDist, uVigA, uVigB; uniform float uFill, uVigK;
+bool off;                                                     // beyond the photo's frame (the lens correction can still find picture there)
+vec2 sensor(vec2 q, out float r) {                            // q -> place on the sensor (0..1); r = its distance from the centre
+  vec2 s = vec2(q.x * uAngle.x + q.y * uAngle.y, -q.x * uAngle.y + q.y * uAngle.x);
+  for (int i = 0; i < uTurns; i++) s = vec2(s.y, -s.x);
+  off = any(greaterThan(abs(s), uPhoto * .5 + .5));
+  float diag = length(uPhoto) * .5; r = length(s) / diag;
+  if (uLens) { float k = (1. + r * (uDist.w + r * (uDist.z + r * (uDist.y + r * uDist.x)))) * uFill; s *= k; r *= k; }
+  return s / uPhoto + .5;
+}
+float corner(float r) {                                       // the gain that makes up for the lens's dark corners
+  if (!uLens) return 1.;
+  r = min(r, 1.05);
+  return 1. + uVigK * (((((((uVigA.x * r + uVigA.y) * r + uVigA.z) * r + uVigA.w) * r + uVigB.x) * r + uVigB.y) * r + uVigB.z) * r + uVigB.w) * r;
+}`;
+
 const GLSL = {
   // Sensor values -> linear camera colours, white-balanced as shot. Rebuilds clipped highlights from the channels that survived.
   linear: `uniform usampler2D uSensor; uniform vec3 uOffset, uGain, uWb; out vec4 o;
@@ -176,23 +197,30 @@ void main() {
   o = vec4(mix(fixed_, vec3(max(fixed_.r, max(fixed_.g, fixed_.b))), all_), 1.);
 }`,
 
-  // Local brightness, small: log2 luminance and its square, then (after blurring) the guided filter's a and b.
+  // Local brightness and haze, small: log2 of the luminance (l) and of the weakest channel (d) with their products, then
+  // (after blurring) the guided filter's factors: brightness = r * l + g, haze = b * l + a.
   guide: `uniform sampler2D uImage; uniform vec3 uLuma; uniform vec2 uSize; uniform float uLod; out vec4 o;
-void main() { float l = log2(max(dot(textureLod(uImage, gl_FragCoord.xy / uSize, uLod).rgb, uLuma), 1e-4)); o = vec4(l, l * l, 0., 1.); }`,
-  blur: `uniform sampler2D uImage; uniform ivec2 uDir; out vec4 o;
+void main() {
+  vec3 c = textureLod(uImage, gl_FragCoord.xy / uSize, uLod).rgb;
+  float l = log2(max(dot(c, uLuma), 1e-4)), d = log2(max(min(c.r, min(c.g, c.b)), 1e-4)); o = vec4(l, l * l, d, l * d);
+}`,
+  blur: `uniform sampler2D uImage; uniform ivec2 uDir; uniform float uSigma; out vec4 o;
 void main() {
   ivec2 p = ivec2(gl_FragCoord.xy), hi = textureSize(uImage, 0) - 1; vec4 s = vec4(0.); float t = 0.;
-  for (int i = -14; i <= 14; i++) { float w = exp(-float(i * i) / 98.); s += w * texelFetch(uImage, clamp(p + uDir * i, ivec2(0), hi), 0); t += w; }
+  for (int i = -14; i <= 14; i++) { float w = exp(-float(i * i) / (2. * uSigma * uSigma)); s += w * texelFetch(uImage, clamp(p + uDir * i, ivec2(0), hi), 0); t += w; }
   o = s / t;
 }`,
-  coeff: `uniform sampler2D uImage; out vec4 o;
-void main() { vec2 m = texelFetch(uImage, ivec2(gl_FragCoord.xy), 0).rg; float v = max(0., m.y - m.x * m.x), a = v / (v + .3); o = vec4(a, m.x * (1. - a), 0., 1.); }`,
+  coeff: `uniform sampler2D uImage; uniform float uEdge; out vec4 o;
+void main() {
+  vec4 m = texelFetch(uImage, ivec2(gl_FragCoord.xy), 0); float v = max(0., m.y - m.x * m.x), a = v / (v + uEdge), k = (m.w - m.x * m.z) / (v + .02);
+  o = vec4(a, m.x * (1. - a), k, m.z - k * m.x);
+}`,
 
   recolor: `uniform sampler2D uImage; uniform mat3 uColor; out vec4 o;
 void main() { o = vec4(uColor * texelFetch(uImage, ivec2(gl_FragCoord.xy), 0).rgb, 1.); }`,
 
-  geometry: `uniform sampler2D uImage, uGuide; uniform mat3 uColor; uniform vec3 uLuma; uniform vec2 uOrigin, uPhoto, uAngle; uniform float uStep;
-uniform int uTurns; uniform bool uLens; uniform vec4 uDist, uVigA, uVigB; uniform float uFill, uVigK; out vec4 o;
+  geometry: `${GLSL_PLACE}
+uniform sampler2D uGuide; uniform mat3 uColor; uniform vec3 uLuma; out vec4 o;
 vec3 bicubic(vec2 uv) {                                       // Catmull-Rom with 9 bilinear reads
   vec2 size = vec2(textureSize(uImage, 0)), p = uv * size, c = floor(p - .5) + .5, f = p - c;
   vec2 w0 = f * (-.5 + f * (1. - .5 * f)), w1 = 1. + f * f * (-2.5 + 1.5 * f), w2 = f * (.5 + f * (2. - 1.5 * f)), w3 = f * f * (-.5 + .5 * f);
@@ -201,15 +229,6 @@ vec3 bicubic(vec2 uv) {                                       // Catmull-Rom wit
          + textureLod(uImage, vec2(t0.x, t12.y), 0.).rgb * w0.x * w12.y + textureLod(uImage, t12, 0.).rgb * w12.x * w12.y + textureLod(uImage, vec2(t3.x, t12.y), 0.).rgb * w3.x * w12.y
          + textureLod(uImage, vec2(t0.x, t3.y), 0.).rgb * w0.x * w3.y + textureLod(uImage, vec2(t12.x, t3.y), 0.).rgb * w12.x * w3.y + textureLod(uImage, t3, 0.).rgb * w3.x * w3.y;
   return s;
-}
-bool off;                                                     // beyond the photo's frame (the lens correction can still find picture there)
-vec2 sensor(vec2 q, out float r) {                            // q -> place on the sensor (0..1); r = its distance from the centre
-  vec2 s = vec2(q.x * uAngle.x + q.y * uAngle.y, -q.x * uAngle.y + q.y * uAngle.x);
-  for (int i = 0; i < uTurns; i++) s = vec2(s.y, -s.x);
-  off = any(greaterThan(abs(s), uPhoto * .5 + .5));
-  float diag = length(uPhoto) * .5; r = length(s) / diag;
-  if (uLens) { float k = (1. + r * (uDist.w + r * (uDist.z + r * (uDist.y + r * uDist.x)))) * uFill; s *= k; r *= k; }
-  return s / uPhoto + .5;
 }
 void main() {
   vec2 q = uOrigin + gl_FragCoord.xy * uStep; float r, r_;
@@ -224,12 +243,18 @@ void main() {
     c *= .25;
   }
   float l = log2(max(dot(c, uLuma), 1e-4)); vec2 g = textureLod(uGuide, uv, 0.).rg; float local = g.x * l + g.y;
-  if (uLens) {
-    r = min(r, 1.05);
-    float v = (((((((uVigA.x * r + uVigA.y) * r + uVigA.z) * r + uVigA.w) * r + uVigB.x) * r + uVigB.y) * r + uVigB.z) * r + uVigB.w) * r;
-    float gain = 1. + uVigK * v; c *= gain; local += log2(gain);
-  }
+  float gain = corner(r); c *= gain; local += log2(gain);
   o = vec4(uColor * c, hide ? -30. : local);
+}`,
+
+  // For the finished pixels: brightness of their close surroundings (texture works on what differs from it) and the haze over them.
+  around: `${GLSL_PLACE}
+uniform sampler2D uSource, uFine, uGuide; out vec4 o;
+void main() {
+  float r; vec2 uv = sensor(uOrigin + gl_FragCoord.xy * uStep, r); float gain = log2(corner(r));
+  float l = log2(max(dot(texelFetch(uSource, ivec2(gl_FragCoord.xy), 0).rgb, LUMA), 1e-4)) - gain;
+  vec4 f = textureLod(uFine, uv, 0.), g = textureLod(uGuide, uv, 0.);
+  o = vec4(f.x * l + f.y + gain, min(g.z * l + g.w, l) + gain, 0., 1.);
 }`,
 
   // One level of an a-trous wavelet that smooths only what noise could explain. Works on square roots, where noise is even;
@@ -263,7 +288,9 @@ void main() {
   o = vec4(c.rgb * k * k, c.a);
 }`,
 
-  finish: `uniform sampler2D uImage, uTone; uniform mat3 uBalance; uniform float uExposure, uHighlights, uShadows, uVibrance, uSaturation, uFlip, uDim; uniform vec3 uOutside; uniform vec4 uKeep; out vec4 o;
+  finish: `uniform sampler2D uImage, uTone, uAround; uniform mat3 uBalance; uniform float uExposure, uHighlights, uShadows, uVibrance, uSaturation, uFlip, uDim; uniform vec3 uOutside; uniform vec4 uKeep; out vec4 o;
+uniform float uTexture, uClarity, uDehaze, uAir, uVignette, uStep; uniform vec2 uOrigin; uniform vec4 uCrop; uniform vec3 uMix[8]; uniform bool uMixer, uWarn;
+const float HUES[9] = float[9](.384, .96, 1.745, 2.478, 3.403, 4.45, 5.236, 6.021, 6.667);      // the mixer's colours around the circle, and red again
 float tone(float x) { float i = pow(clamp(x / ${LUT_MAX}.0, 0., 1.), 1. / 2.4) * ${LUT_SIZE - 1}.0; int a = int(i); return mix(texelFetch(uTone, ivec2(a, 0), 0).r, texelFetch(uTone, ivec2(min(a + 1, ${LUT_SIZE - 1}), 0), 0).r, fract(i)); }
 vec3 decode(vec3 v) { return mix(v / 12.92, pow((max(v, 0.) + .055) / 1.055, vec3(2.4)), step(.04045, v)); }
 vec3 encode(vec3 v) { return mix(v * 12.92, 1.055 * pow(max(v, 1e-6), vec3(1. / 2.4)) - .055, step(.0031308, v)); }
@@ -277,24 +304,42 @@ void main() {
   vec4 src = texelFetch(uImage, p, 0);
   float hide = p.x < int(uKeep.x) || p.y < int(uKeep.y) || p.x >= int(uKeep.z) || p.y >= int(uKeep.w) ? uDim : 0.;     // outside the crop
   if (src.a < -25. || hide >= 1.) { o = vec4(uOutside, 1.); return; }
-  float local = src.a + uExposure;
-  float ev = uExposure + 2. * uHighlights * smoothstep(-3.5, .5, local) + 2. * uShadows * (1. - smoothstep(-8., -2.5, local));
-  vec3 c = max(uBalance * src.rgb, 0.) * exp2(ev);
+  vec3 c = src.rgb; float around = src.a, detail = 0.;
+  if (uClarity != 0.) { float d = log2(max(dot(c, LUMA), 1e-4)) - src.a; detail = uClarity * .75 * d / (1. + .7 * abs(d)) * smoothstep(-10., -6., src.a + uExposure) * (1. - .6 * smoothstep(-2., .5, src.a + uExposure)); }
+  if (uTexture != 0.) { float d = log2(max(dot(c, LUMA), 1e-4)) - texelFetch(uAround, p, 0).r; detail += uTexture * .9 * d / (1. + 1.2 * abs(d)); }
+  if (uDehaze > 0.) {                                        // haze adds the same light everywhere: take it off, and stretch what is left
+    float veil = .85 * uDehaze * min(exp2(texelFetch(uAround, p, 0).g), uAir), left = 1. - veil / uAir, base = exp2(around);
+    c = max(c - veil, 0.) / left; around = log2(max((base - min(veil, .9 * base)) / left, 1e-5));
+  } else if (uDehaze < 0.) c += (uAir * .7 - c) * -uDehaze * .4;
+  float local = around + uExposure;
+  float ev = uExposure + detail + 2. * uHighlights * smoothstep(-3.5, .5, local) + 2. * uShadows * (1. - smoothstep(-8., -2.5, local));
+  if (uVignette != 0.) ev += 2.2 * uVignette * smoothstep(.35, 1.1, length((uOrigin + (vec2(p) + .5) * uStep - uCrop.xy) / uCrop.zw) * .7071);
+  c = max(uBalance * c, 0.) * exp2(ev);
   // The tone curve goes on the strongest and weakest channel, and the middle one keeps its place between them: hues stay put.
   float hi = max(c.r, max(c.g, c.b)), lo = min(c.r, min(c.g, c.b)), th = tone(hi), tl = tone(lo);
   float top = max(c.b, 1e-6), sky = smoothstep(0., .1, (c.b - c.g) / top) * smoothstep(0., .1, (c.g - c.r) / top);
   c = SRGB * decode(clamp(tl + (c - lo) / max(hi - lo, 1e-7) * (th - tl), 0., 1.));
   // Two habits of the camera's own look: bright colours keep a little more colour than the curve leaves them, blue skies a lot more.
   float y = dot(c, LUMA709); c = y + (c - y) * (1. + smoothstep(.15, .7, y) * (.2 + .6 * sky));
-  if (uVibrance != 0. || uSaturation != 0.) {
+  if (uVibrance != 0. || uSaturation != 0. || uMixer) {
     vec3 lab = LAB * root(LMS * c); float chroma = length(lab.yz);
     float k = (1. + uSaturation) * (1. + uVibrance * (1. - smoothstep(.02, .24, chroma)));
+    if (uMixer) {                                             // each colour shares the change of the two mixer colours it lies between
+      float hue = atan(lab.z, lab.y); if (hue < HUES[0]) hue += 6.28318531;
+      int i = 0; while (i < 7 && hue >= HUES[i + 1]) i++;
+      vec3 m = mix(uMix[i], uMix[(i + 1) & 7], smoothstep(0., 1., (hue - HUES[i]) / (HUES[i + 1] - HUES[i]))); float much = smoothstep(.004, .06, chroma);
+      float turn = m.x * .55 * much, sn = sin(turn), cs = cos(turn); lab.yz = vec2(lab.y * cs - lab.z * sn, lab.y * sn + lab.z * cs);
+      float gain = exp2(m.z * .45 * much); if (gain > 1.) gain /= 1. + pow(max(lab.x, 0.), 4.) * (gain - 1.);      // brighter, but never up to plain white
+      k *= 1. + m.y; lab *= vec3(gain, vec2(gain > 1. ? gain : sqrt(gain)));      // a darker color gets richer
+    }
     lab.yz *= max(k, 0.); vec3 lms = inverse(LAB) * lab; c = inverse(LMS) * (lms * lms * lms);
   }
   y = clamp(dot(c, LUMA709), 0., 1.); vec3 d = c - y;                                                 // pull colours sRGB can't show towards grey
   vec3 room = mix(vec3(y) / max(-d, 1e-6), vec3(1. - y) / max(d, 1e-6), step(0., d)); c = y + d * min(1., min(room.r, min(room.g, room.b)));
   float grain = fract(52.9829189 * fract(dot(vec2(p), vec2(.06711056, .00583715)))) - .5;  // hides banding in skies
-  o = vec4(mix(encode(clamp(c, 0., 1.)), uOutside, hide) + grain / 255., 1.);
+  c = encode(clamp(c, 0., 1.));
+  if (uWarn) { if (min(c.r, min(c.g, c.b)) > .991) c = vec3(1., .16, .12); else if (max(c.r, max(c.g, c.b)) < .005) c = vec3(.16, .38, 1.); }     // no detail left here
+  o = vec4(mix(c, uOutside, hide) + grain / 255., 1.);
 }`,
 };
 
@@ -411,16 +456,31 @@ class Developer {
     const color = mat.inv(toCamera);
     const luma = [0, 1, 2].map(c => 0.2627 * color[c] + 0.678 * color[c + 3] + 0.0593 * color[c + 6]);
 
-    const gw = 348, gh = Math.round(gw * h / w);
-    const a = this.target('guideA', gw, gh, gl.RGBA32F), b = this.target('guideB', gw, gh, gl.RGBA32F);
-    this.draw('guide', a, { uImage: image.tex, uLuma: luma, uSize: [gw, gh], uLod: Math.max(0, Math.log2(w / gw)) });
-    this.draw('blur', b, { uImage: a.tex, uDir: [1, 0] });
-    this.draw('blur', a, { uImage: b.tex, uDir: [0, 1] });
-    this.draw('coeff', b, { uImage: a.tex });
-    this.draw('blur', a, { uImage: b.tex, uDir: [1, 0] });
-    const guide = this.makeTarget(gl.RGBA16F, gw, gh, gl.LINEAR);
-    this.draw('blur', guide, { uImage: a.tex, uDir: [0, 1] });
-    return { id: ++Developer.count, info, image, guide, color, toCamera, luma, fill: info.lens ? lensFill(info) : 1 };
+    const photo = { id: ++Developer.count, info, image, fine: null, color, toCamera, luma, fill: info.lens ? lensFill(info) : 1 };
+    photo.guide = this.surroundings(photo, 348, 7, 0.3, g => { photo.air = g; });
+    return photo;
+  }
+
+  /** A guided filter's factors for a photo (see "guide" in GLSL): local brightness that follows strong edges. width: of the
+      small copy it is measured on; sigma: how far it looks, in pixels of that copy; edge: contrast that counts as an edge.
+      air: receives the brightness of the photo's haziest part. */
+  surroundings(photo, width, sigma, edge, air = null) {
+    const gl = this.gl, { image, luma } = photo, gw = Math.min(width, image.w), gh = Math.round(gw * image.h / image.w);
+    const a = this.target('guideA' + gw, gw, gh, gl.RGBA32F), b = this.target('guideB' + gw, gw, gh, gl.RGBA32F);
+    this.draw('guide', a, { uImage: image.tex, uLuma: luma, uSize: [gw, gh], uLod: Math.max(0, Math.log2(image.w / gw)) });
+    this.draw('blur', b, { uImage: a.tex, uDir: [1, 0], uSigma: sigma });
+    this.draw('blur', a, { uImage: b.tex, uDir: [0, 1], uSigma: sigma });
+    if (air) {
+      const px = new Float32Array(gw * gh * 4);
+      gl.readPixels(0, 0, gw, gh, gl.RGBA, gl.FLOAT, px);
+      const weakest = new Float32Array(gw * gh).map((_, i) => px[i * 4 + 2]).sort();
+      air(clamp(Math.pow(2, weakest[Math.floor(weakest.length * 0.995)]), 0.02, 1.5));
+    }
+    this.draw('coeff', b, { uImage: a.tex, uEdge: edge });
+    this.draw('blur', a, { uImage: b.tex, uDir: [1, 0], uSigma: sigma });
+    const out = this.makeTarget(gl.RGBA16F, gw, gh, gl.LINEAR);
+    this.draw('blur', out, { uImage: a.tex, uDir: [0, 1], uSigma: sigma });
+    return out;
   }
 
   unload(photo) {
@@ -428,6 +488,7 @@ class Developer {
     if (this.cleanKey && this.cleanKey.startsWith(photo.id + '|')) this.cleanKey = null;
     this.freeTarget(photo.image);
     this.freeTarget(photo.guide);
+    this.freeTarget(photo.fine);
   }
 
   /** Smooth noise out of target `out`, using `spare` in turns; returns the two swapped so that the result comes first.
@@ -463,9 +524,8 @@ class Developer {
 
   /** Everything before the tone steps, for a viewport. slot names the set of targets to use and keep. */
   detail(photo, e, view, slot) {
-    const gl = this.gl, { info } = photo, { w, h, x, y, step } = view;
-    const lens = !!info.lens && e.lens !== false, angle = (e.angle || 0) * Math.PI / 180, turns = photoTurns(info, e);
-    const key = JSON.stringify([photo.id, w, h, x, y, step, lens, angle, turns, e.sharpen, e.nr_luma, e.nr_color]);
+    const { info } = photo, { w, h, step } = view, place = this.place(photo, e, view);
+    const key = JSON.stringify([photo.id, w, h, place.uOrigin, step, place.uLens, place.uAngle, place.uTurns, e.sharpen, e.nr_luma, e.nr_color]);
     if (this.keys[slot] && this.keys[slot].key === key && this.targets[slot + 'A'] && this.targets[slot + 'A'].w === w) return this.keys[slot].out;
     let out = this.target(slot + 'A', w, h), spare = this.target(slot + 'B', w, h);
     // Expected noise grows with the square root of ISO. A half-size photo averages some of it, and so does a shrunk view.
@@ -473,9 +533,7 @@ class Developer {
     const grain = 0.0022 * Math.sqrt(info.iso / 100) * (half ? 0.7 : 1), noise = grain / shrink;
     const clean = noisy && half && shrink > 1 ? this.clean(photo, e, grain) : null;
     this.draw('geometry', out, {
-      uImage: clean || photo.image.tex, uGuide: photo.guide.tex, uColor: clean ? mat.diag([1, 1, 1]) : photo.color, uLuma: clean ? [0.2627, 0.678, 0.0593] : photo.luma, uOrigin: [x, y], uStep: step,
-      uPhoto: [info.width, info.height], uAngle: [Math.cos(angle), Math.sin(angle)], uTurns: turns, uLens: lens,
-      ...(lens ? { uDist: info.lens.d, uVigA: info.lens.v.slice(0, 4), uVigB: info.lens.v.slice(4), uVigK: info.lens.vs, uFill: photo.fill } : {}),
+      ...place, uImage: clean || photo.image.tex, uGuide: photo.guide.tex, uColor: clean ? mat.diag([1, 1, 1]) : photo.color, uLuma: clean ? [0.2627, 0.678, 0.0593] : photo.luma,
     });
     if (noisy && !clean) [out, spare] = this.denoise(out, spare, e, noise, shrink * info.width / photo.image.w);
     if (e.sharpen > 0) {
@@ -487,8 +545,27 @@ class Developer {
     return out;
   }
 
+  /** Where a viewport lies on the sensor, as uniforms. */
+  place({ info, fill }, e, { x, y, step }) {
+    const lens = !!info.lens && e.lens !== false, angle = (e.angle || 0) * Math.PI / 180;
+    return { uOrigin: [x, y], uStep: step, uPhoto: [info.width, info.height], uAngle: [Math.cos(angle), Math.sin(angle)], uTurns: photoTurns(info, e), uLens: lens,
+      ...(lens ? { uDist: info.lens.d, uVigA: info.lens.v.slice(0, 4), uVigB: info.lens.v.slice(4), uVigK: info.lens.vs, uFill: fill } : {}) };
+  }
+
+  /** What texture and dehaze need to know about each pixel's surroundings. source: the result of detail(). */
+  around(photo, e, view, slot, source) {
+    const { key } = this.keys[slot], name = slot + 'Around', old = this.targets[name];
+    if (this.keys[name] === key && old && old.w === view.w && old.h === view.h) return old;
+    if (!photo.fine) photo.fine = this.surroundings(photo, 1392, 3, 0.08);
+    const out = this.target(name, view.w, view.h);
+    this.draw('around', out, { ...this.place(photo, e, view), uSource: source.tex, uFine: photo.fine.tex, uGuide: photo.guide.tex });
+    this.keys[name] = key;
+    return out;
+  }
+
   /** Develop a viewport into target (null: the canvas). view.keep: the part to show, in output pixels [left, top, right,
-      bottom]; what lies around it fades towards view.outside by view.dim (1 = not shown at all). */
+      bottom]; what lies around it fades towards view.outside by view.dim (1 = not shown at all). view.warn: mark blown and
+      blocked areas. */
   render(photo, e, view, slot = 'view', target = null) {
     const gl = this.gl, source = this.detail(photo, e, view, slot), v = k => (e[k] || 0) / 100;
     const toneKey = JSON.stringify([e.whites, e.blacks, e.contrast, e.curve]);
@@ -497,7 +574,11 @@ class Developer {
       gl.bindTexture(gl.TEXTURE_2D, this.toneTex);
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, LUT_SIZE, 1, gl.RED, gl.FLOAT, toneTable(e));
     }
+    const around = e.texture || e.dehaze ? this.around(photo, e, view, slot, source) : source, crop = cropRect(photo.info, e);
+    const mix = MIX_COLORS.flatMap(c => ['h', 's', 'l'].map(part => v(`mix_${c}_${part}`)));
     this.draw('finish', target, {
+      uTexture: v('texture'), uClarity: v('clarity'), uDehaze: v('dehaze'), uAir: photo.air, uAround: around.tex, uVignette: v('vignette'),
+      uOrigin: [view.x, view.y], uStep: view.step, uCrop: [crop.x, crop.y, crop.w / 2, crop.h / 2], 'uMix[0]': mix, uMixer: mix.some(Boolean), uWarn: !!view.warn,
       uImage: source.tex, uTone: this.toneTex, uBalance: this.balance(photo, e), uExposure: e.exposure || 0, uHighlights: v('highlights'), uShadows: v('shadows'),
       uVibrance: v('vibrance'), uSaturation: v('saturation'), uFlip: target ? 0 : this.canvas.height,
       uKeep: view.keep || [0, 0, view.w, view.h], uDim: view.dim ?? 1, uOutside: view.outside || [0, 0, 0],
@@ -560,8 +641,9 @@ class Developer {
 
   /** Free the big targets used by full-size exports. */
   releaseTiles() {
-    for (const name of ['tileA', 'tileB', 'tileOut']) { this.freeTarget(this.targets[name]); delete this.targets[name]; }
+    for (const name of ['tileA', 'tileB', 'tileOut', 'tileAround']) { this.freeTarget(this.targets[name]); delete this.targets[name]; }
     delete this.keys.tile;
+    delete this.keys.tileAround;
   }
 }
 Developer.count = 0;

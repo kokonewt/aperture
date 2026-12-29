@@ -6,7 +6,7 @@ async function boot() {
   S.settings = b.settings; S.paths = b.paths; S.fonts = b.fonts; S.ratios = b.ratios; S.formats = b.formats;
   S.lineup = b.settings.lineup || [];
   S.token = b.token;
-  S.detailKeys = b.detail_keys; S.postcards = b.postcards; S.version = b.version;
+  S.detailKeys = b.detail_keys; S.postcards = b.postcards; S.version = b.version; S.presets = b.presets;
   if (b.busy) S.task = { kind: b.busy, fraction: 0, done: 0, total: 0, name: '' };
   if (b.dropped && b.dropped.length) S.view = 'dropped';
   await loadLocale(S.settings.app_language);
@@ -90,7 +90,7 @@ async function guardInfo() {
   return ok;
 }
 
-const listSig = view => (S.lists[view] || []).map(i => `${i.path}|${i.mtime}|${(i.exported || []).join(',')}|${i.thumb}|${i.done ? 1 : 0}`).join('\n');
+const listSig = view => (S.lists[view] || []).map(i => `${i.path}|${i.mtime}|${(i.exported || []).join(',')}|${i.thumb}|${i.done ? 1 : 0}|${i.flagged ? 1 : 0}`).join('\n');
 
 async function setView(view) {
   if (S.view === view) return;
@@ -250,6 +250,7 @@ function bindGlobalEvents() {
       return;
     }
     if (ctrl && ['1', '2', '3'].includes(e.key)) { e.preventDefault(); setMode(MODES[Number(e.key) - 1]); return; }
+    if (ctrl && e.shiftKey && key === 'e') { e.preventDefault(); if (S.view === 'develop') exportFlagged(); return; }
     if (ctrl && e.key === 'Enter') { e.preventDefault(); if (S.view === 'exports') saveLineup(); else if (S.view === 'develop') exportDeveloped(); else runExport(); return; }
     if (ctrl && key === 's') { e.preventDefault(); saveInfo(); return; }
     if (ctrl && e.key === ',') { e.preventDefault(); setView('settings'); return; }

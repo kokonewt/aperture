@@ -17,7 +17,7 @@ const D = {
   edits: {}, last: '{}', history: new Map(),     // history: path -> {undo, redo}, JSON snapshots
   cache: new Map(), clip: null, seq: 0,
   zoom: null, center: [0, 0], view: null,        // zoom: photo pixels per screen pixel; null = fit
-  tool: null, toolStart: '{}', before: false,
+  tool: null, toolStart: '{}', before: false, warn: false, trial: null,          // trial: edits only tried on, while the pointer is over a preset
   panel: null, rows: {}, exporting: null,
 };
 
@@ -223,8 +223,8 @@ function developView(e) {
 
 function drawDevelop() {
   if (!D.info || !D.root || !D.engine) return;
-  const e = D.before ? { ...D.info.defaults, ...geometryOf(D.edits) } : fullEdits();
-  const view = D.view = developView(e);
+  const e = D.before ? { ...D.info.defaults, ...geometryOf(D.edits) } : { ...fullEdits(), ...D.trial };
+  const view = D.view = { ...developView(e), warn: D.warn };
   if (D.canvas.width !== view.w || D.canvas.height !== view.h) { D.canvas.width = view.w; D.canvas.height = view.h; }
   if (view.step < 1.9 && !D.tool) loadFull();
   D.engine.render(view.step < 1.9 && D.full || D.photo, e, view);
@@ -329,7 +329,7 @@ function renderDevCaption() {
       h('span', null, `${sel.findIndex(i => i.path === cur.path) + 1} / ${sel.length}`),
       h('button', { class: 'btn icon', title: `${t('next')} (])`, onClick: () => stepCurrent(1) }, icon('chevronRight'))));
   }
-  parts.push(h('span', { class: 'file' }, cur.name));
+  parts.push(h('button', { class: 'btn ghost icon flag-btn' + (cur.flagged ? ' on' : ''), title: `${t(cur.flagged ? 'unflag' : 'flag')} (P)`, onClick: () => flagSelected() }, icon('flag')), h('span', { class: 'file' }, cur.name));
   const hold = h('button', { class: 'btn ghost', title: t('dev_before_tip') }, icon('compare'), t('dev_before'));
   hold.addEventListener('pointerdown', () => setBefore(true));
   for (const end of ['pointerup', 'pointerleave', 'pointercancel']) hold.addEventListener(end, () => setBefore(false));
@@ -437,21 +437,24 @@ async function sendThumb(path, info, photo) {
 
 function copyEdits() {
   if (!D.info) return;
-  D.clip = Object.fromEntries(Object.entries(D.edits).filter(([k]) => !GEOMETRY_KEYS.includes(k)));
+  D.clip = lookOf(D.edits);
   toast(t('dev_copied'), { kind: 'info', iconName: 'copy' });
   renderToolbar();
 }
 
 /** Give the selected photos the copied edits. Each keeps its own crop. */
-async function pasteEdits() {
-  if (!D.clip || !D.info) return;
-  const clip = JSON.stringify(D.clip), others = selectedItems().filter(i => i.path !== D.path);
-  const replaced = others.filter(i => i.edited).length;
-  if (replaced && !await confirmDialog({ title: tn('dev_paste_title', replaced), message: t('dev_paste_msg'), confirm: t('dev_paste') })) return;
+async function pasteEdits() { if (D.clip) await giveEdits(D.clip); }
+
+/** Put a look on the selected photos. merge: keep the settings it doesn't mention. */
+async function giveEdits(look, merge = false) {
   if (!D.info) return;
-  replaceEdits({ ...JSON.parse(clip), ...geometryOf(D.edits) });
+  const clip = JSON.stringify(look), others = selectedItems().filter(i => i.path !== D.path);
+  const replaced = others.filter(i => i.edited).length;
+  if (replaced && !merge && !await confirmDialog({ title: tn('dev_paste_title', replaced), message: t('dev_paste_msg'), confirm: t('dev_paste') })) return;
+  if (!D.info) return;
+  replaceEdits({ ...(merge ? D.edits : geometryOf(D.edits)), ...JSON.parse(clip) });
   if (!others.length) return;
-  const res = await call('paste_edits', others.map(i => i.path), JSON.parse(clip));
+  const res = await call('paste_edits', others.map(i => i.path), JSON.parse(clip), merge);
   if (!res) return;
   if (res.failures.length) confirmDialog({ title: tn('n_failed', res.failures.length), message: res.failures.slice(0, 8).join('\n'), cancel: null });
   else toast(tn('dev_pasted', others.length + 1));
@@ -499,6 +502,67 @@ function pickNeutral([x, y]) {
   commitEdits();
   endTool();
 }
+
+// ---------------------------------------------------------------------------
+// One-click adjustments: automatic light, level, presets
+// ---------------------------------------------------------------------------
+function autoDevelop() {
+  if (!D.info) return;
+  endTool();
+  const base = { ...fullEdits(), vignette: 0 }, next = { ...D.edits };
+  for (const key of LIGHT_KEYS) { delete base[key]; delete next[key]; }
+  const light = autoLight(edits => lightLevels(D.engine.small(D.photo, { ...base, ...edits }, 256, 'hist').data));
+  for (const [key, v] of Object.entries(light)) if (v) next[key] = v;
+  replaceEdits(next);
+}
+
+function levelPhoto() {
+  if (!D.info) return;
+  const { turns, lens } = D.edits, angle = findLevel(turned => {
+    const { w, h: hgt, data } = D.engine.small(D.photo, { ...D.info.defaults, turns, lens, angle: turned }, 768, 'level'), gray = new Uint8Array(w * hgt);
+    for (let i = 0; i < gray.length; i++) gray[i] = 0.2126 * data[i * 4] + 0.7152 * data[i * 4 + 1] + 0.0722 * data[i * 4 + 2];
+    return { gray, w, h: hgt };
+  });
+  if (angle === null) { toast(t('dev_level_none'), { kind: 'info' }); return; }
+  straighten(Math.round(angle * 10) / 10, D.edits.crop ? cropRect(D.info, D.edits) : null);
+  commitEdits();
+  syncDevPanel();
+}
+
+const lookOf = edits => Object.fromEntries(Object.entries(edits).filter(([k]) => !GEOMETRY_KEYS.includes(k)));
+
+function showPresets(anchor) {
+  if (!D.info) return;
+  const list = () => [
+    ...S.presets.map(p => ({
+      label: p.name, action: () => { applyPreset(p); },
+      onHover: on => { D.trial = on ? p.edits : null; drawSoon(); },       // shown on the photo while the pointer is over it
+      onRemove: () => { D.trial = null; drawSoon(); storePresets(S.presets.filter(x => x !== p)); return list(); },
+    })),
+    ...(S.presets.length ? ['sep'] : []),
+    { label: t('preset_save'), icon: 'plus', disabled: !Object.keys(lookOf(D.edits)).length, action: () => { savePreset(); } },
+  ];
+  showMenu(anchor, list(), { align: 'right', header: S.presets.length ? null : t('preset_none'), onClose: () => { D.trial = null; drawSoon(); } });
+}
+
+async function storePresets(presets) {
+  S.presets = presets;
+  const res = await call('save_presets', presets);
+  if (res && res.presets) S.presets = res.presets;
+  else if (res) toast(t('dev_save_failed', { msg: res.error }), { kind: 'error' });
+}
+
+async function savePreset() {
+  const look = lookOf(D.edits), own = ['exposure', 'temp', 'tint'], answer = await promptDialog({ title: t('preset_save_title'), placeholder: t('preset_name'), option: own.some(k => k in look) ? t('preset_own') : null });
+  if (!answer) return;
+  if (!answer.option) for (const key of own) delete look[key];             // they suit one photo's light, rarely the next one's
+  if (!Object.keys(look).length) { toast(t('preset_empty'), { kind: 'info' }); return; }
+  await storePresets([...S.presets.filter(p => p.name !== answer.text), { name: answer.text, edits: look }]);
+  toast(t('preset_saved', { name: answer.text }), { iconName: 'bookmark' });
+}
+
+/** A preset changes what it was saved with and leaves the other settings alone. */
+function applyPreset(preset) { return giveEdits(preset.edits, true); }
 
 // ---------------------------------------------------------------------------
 // Crop: the box is DOM over the canvas; its numbers are photo pixels until they are stored
@@ -607,35 +671,97 @@ function placeCropBox() {
 // ---------------------------------------------------------------------------
 // Controls
 // ---------------------------------------------------------------------------
-/** A slider for one edit. The fill starts at the default, and a double-click returns there. */
-function editSlider(key, min, max, { step = 1, digits = 0, log = false, onChange = v => changeEdit(key, v), onStart = null } = {}) {
+const KNOB = 4;                                  // px, width of a slider's handle (styles.css: .slider)
+
+/** A slider for one edit. The fill starts at the default, and a double-click returns there. Dragging with Shift held moves a
+    fifth as far. The number can be typed, dragged sideways, or stepped with the up and down keys. */
+function editSlider(key, min, max, { label = t('dev_' + key), step = 1, fine = step, digits = 0, log = false, onChange = v => changeEdit(key, v), onStart = null } = {}) {
   const num = h('input', { class: 'num', type: 'text', spellcheck: 'false' });
-  const input = h('input', { class: 'slider edit ' + key, type: 'range', min: log ? 0 : min, max: log ? 1000 : max, step: log ? 1 : step });
+  const input = h('input', { class: 'slider edit ' + key, type: 'range', min: log ? 0 : min, max: log ? 1000 : max, step: log ? 1 : fine, tabIndex: -1 });
+  const track = h('div', { class: 'edit-track' }, input), lo = Number(input.min), hi = Number(input.max);
   const toPos = v => (log ? 1000 * Math.log(v / min) / Math.log(max / min) : v);
-  const fromPos = p => (log ? Math.round(min * Math.pow(max / min, p / 1000) / 50) * 50 : Number(p));
-  const show = v => (min < 0 && Number(v.toFixed(digits)) > 0 ? '+' : '') + v.toFixed(digits);
-  const pct = p => (p - input.min) / (input.max - input.min) * 100;
+  const round = (v, by) => clamp(Number((Math.round(v / by) * by).toFixed(4)), min, max);
+  const fromPos = (p, slow) => round(log ? min * Math.pow(max / min, p / 1000) : p, slow ? fine : step);
+  const show = v => { const s = v.toFixed(digits); return (min < 0 && Number(s) > 0 ? '+' : '') + s; };
+  const pct = p => (p - lo) / (hi - lo) * 100;
   const paint = v => {
-    const a = pct(input.value), b = pct(toPos(baseValue(key)));
+    const a = pct(toPos(v)), b = pct(toPos(baseValue(key)));
+    input.value = toPos(v);
     input.style.setProperty('--a', `${Math.min(a, b)}%`);
     input.style.setProperty('--b', `${Math.max(a, b)}%`);
     if (document.activeElement !== num) num.value = show(v);
   };
-  const commit = () => { D.dragging = null; commitEdits(); };
-  const set = v => { if (onStart) onStart(); onChange(v); el.sync(); commit(); };
-  input.addEventListener('pointerdown', () => { if (onStart) onStart(); });
-  input.addEventListener('input', () => { const v = fromPos(input.value); onChange(v); paint(v); });
-  input.addEventListener('change', commit);
-  num.addEventListener('focus', () => num.select());
+  const set = v => { if (onStart) onStart(); onChange(v); el.sync(); commitEdits(); };
+
+  /** Follow the pointer until it is released. perPixel: how far one pixel goes; from: where the drag starts. */
+  const drag = (ev, target, from, perPixel, moved = () => {}) => {
+    let x0 = ev.clientX, p0 = from, slow = ev.shiftKey, p = from;
+    target.setPointerCapture(ev.pointerId);
+    const move = m => {
+      if (m.shiftKey !== slow) { x0 = m.clientX; p0 = p; slow = m.shiftKey; }              // Shift pressed or released on the way: carry on from here
+      p = clamp(p0 + (m.clientX - x0) * perPixel * (slow ? 0.2 : 1), lo, hi);
+      moved();
+      const v = fromPos(p, slow);
+      onChange(v);
+      paint(v);
+    };
+    const up = () => {
+      for (const [name, fn] of [['pointermove', move], ['pointerup', up], ['pointercancel', up]]) target.removeEventListener(name, fn);
+      el.classList.remove('dragging');
+      commitEdits();
+    };
+    target.addEventListener('pointermove', move);
+    target.addEventListener('pointerup', up);
+    target.addEventListener('pointercancel', up);
+    el.classList.add('dragging');
+  };
+  track.addEventListener('pointerdown', ev => {
+    if (ev.button !== 0 || !D.info) return;
+    if (onStart) onStart();
+    const box = track.getBoundingClientRect(), room = box.width - KNOB, now = toPos(editValue(key)), x = ev.clientX - box.left - KNOB / 2;
+    let from = now;
+    if (Math.abs(x - pct(now) / 100 * room) > 7) {        // beside the handle: it comes to the pointer. On it: it stays put until it is dragged.
+      from = clamp(lo + x / room * (hi - lo), lo, hi);
+      onChange(fromPos(from));
+      paint(fromPos(from));
+    }
+    drag(ev, track, from, (hi - lo) / room);
+  });
+  num.addEventListener('pointerdown', ev => {
+    if (ev.button !== 0 || !D.info || document.activeElement === num) return;
+    ev.preventDefault();
+    const x0 = ev.clientX;
+    let dragged = false;
+    const start = m => {
+      if (Math.abs(m.clientX - x0) < 3) return;
+      stop();
+      dragged = true;
+      if (onStart) onStart();
+      drag(m, num, toPos(editValue(key)), log ? 1 : step);
+    };
+    const stop = () => { num.removeEventListener('pointermove', start); num.removeEventListener('pointerup', up); num.removeEventListener('pointercancel', stop); };
+    const up = () => { stop(); if (!dragged) { num.focus(); num.select(); } };
+    num.setPointerCapture(ev.pointerId);
+    num.addEventListener('pointermove', start);
+    num.addEventListener('pointerup', up);
+    num.addEventListener('pointercancel', stop);
+  });
+  num.addEventListener('mousedown', ev => { if (document.activeElement !== num) ev.preventDefault(); });     // focus only when it was a click, not a drag
   num.addEventListener('keydown', e => {
     if (e.key === 'Enter') num.blur();
     if (e.key === 'Escape') { num.value = show(editValue(key)); }
+    if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && D.info) {
+      e.preventDefault();
+      const by = step * (e.shiftKey ? 10 : 1), v = round(editValue(key) + (e.key === 'ArrowUp' ? by : -by), fine);
+      set(v);
+      num.value = show(v);
+    }
   });
-  num.addEventListener('change', () => { const v = parseFloat(num.value.replace('\u2212', '-')); if (D.info && Number.isFinite(v)) set(clamp(v, min, max)); else num.value = show(editValue(key)); });
+  num.addEventListener('change', () => { const v = parseFloat(num.value.replace('\u2212', '-')); if (D.info && Number.isFinite(v)) set(clamp(v, min, max)); else if (D.info) num.value = show(editValue(key)); });
   num.addEventListener('blur', () => { if (D.info) num.value = show(editValue(key)); });
-  const el = h('div', { class: 'edit-row' }, h('div', { class: 'slider-line' }, h('span', { title: t('dev_reset_tip') }, t('dev_' + key)), num), input);
+  const el = h('div', { class: 'edit-row' }, h('div', { class: 'slider-line' }, h('span', { title: t('dev_reset_tip') }, label), num), track);
   el.addEventListener('dblclick', e => { if (e.target !== num && D.info) set(baseValue(key)); });
-  el.sync = () => { const v = editValue(key); input.value = toPos(v); paint(v); };
+  el.sync = () => paint(editValue(key));
   D.rows[key] = el;
   return el;
 }
@@ -697,7 +823,14 @@ function drawHistogram({ data }) {
   const canvas = D.histogram;
   if (!canvas || !canvas.isConnected) return;
   const bins = [0, 1, 2].map(() => new Float32Array(256));
-  for (let i = 0; i < data.length; i += 4) for (let c = 0; c < 3; c++) bins[c][data[i + c]]++;
+  let blown = 0, blocked = 0;
+  for (let i = 0; i < data.length; i += 4) {
+    const r = data[i], g = data[i + 1], b = data[i + 2];
+    bins[0][r]++; bins[1][g]++; bins[2][b]++;
+    if (r > 252 && g > 252 && b > 252) blown++; else if (r < 2 && g < 2 && b < 2) blocked++;
+  }
+  D.warnDark.classList.toggle('hit', blocked > data.length / 4 * 0.002);
+  D.warnLight.classList.toggle('hit', blown > data.length / 4 * 0.002);
   const dpr = window.devicePixelRatio || 1, w = canvas.width = Math.round(canvas.clientWidth * dpr), hgt = canvas.height = Math.round(canvas.clientHeight * dpr);
   // The ends hold everything that is clipped; leave them out when scaling, or a white sky would flatten the rest.
   const top = Math.max(1, ...bins.map(b => b.subarray(3, 252).reduce((m, v) => Math.max(m, v), 0)));
@@ -732,45 +865,94 @@ function cropControls() {
   };
   D.rows.ratios = ratios;
   return h('div', { class: 'crop-tools' }, ratios,
-    h('div', { class: 'card' }, editSlider('angle', -45, 45, { step: 0.1, digits: 1, onStart: () => { start = D.edits.crop ? cropRect(D.info, D.edits) : null; }, onChange: v => straighten(v, start) })),
+    editSlider('angle', -45, 45, { step: 0.1, digits: 1, onStart: () => { start = D.edits.crop ? cropRect(D.info, D.edits) : null; }, onChange: v => straighten(v, start) }),
     h('div', { class: 'crop-actions' },
-      h('button', { class: 'btn', onClick: rotatePhoto }, icon('rotate'), t('dev_rotate')),
+      h('button', { class: 'btn', id: 'dev-level', title: t('dev_level_tip'), onClick: levelPhoto }, icon('level'), t('dev_level')),
+      h('button', { class: 'btn icon', title: t('dev_rotate'), onClick: rotatePhoto }, icon('rotate')),
       h('button', { class: 'btn primary', onClick: () => endTool() }, t('done'))));
+}
+
+// The panel's groups, and which edits each one holds (for its dot and its reset button).
+const MIX_KEYS = MIX_COLORS.map(c => ['h', 's', 'l'].map(part => `mix_${c}_${part}`));
+const DEV_GROUPS = {
+  light: LIGHT_KEYS, color: ['temp', 'tint', 'vibrance', 'saturation'], effects: ['texture', 'clarity', 'dehaze', 'vignette'],
+  mixer: MIX_KEYS.flat(), curve: ['curve'], detail: ['sharpen', 'nr_luma', 'nr_color', 'lens'],
+};
+D.open = new Set(['light', 'color', 'effects']);
+
+function devGroup(name, content, aside = null) {
+  const keys = DEV_GROUPS[name], inner = (...c) => h('span', { class: 'group-aside', onClick: e => e.stopPropagation() }, c);
+  const el = h('div', { class: 'dev-group' + (D.open.has(name) ? ' open' : ''), dataset: { group: name } });
+  const toggle = () => { const on = el.classList.toggle('open'); if (on) D.open.add(name); else D.open.delete(name); };
+  const reset = h('button', { class: 'btn ghost icon group-reset', title: t('dev_reset_group'), onClick: () => replaceEdits(Object.fromEntries(Object.entries(D.edits).filter(([k]) => !keys.includes(k)))) }, icon('undo'));
+  add(el, [h('div', { class: 'group-head', onClick: toggle }, icon('chevronRight'), h('span', { class: 'group-title' }, t('dev_' + name)), h('i'), inner(aside, reset)),
+    h('div', { class: 'group-body' }, h('div', null, content))]);
+  el.sync = () => el.classList.toggle('changed', keys.some(k => k in D.edits));
+  return (D.rows['group_' + name] = el);
+}
+
+/** Hue, saturation and luminance of eight colours, one colour at a time. */
+function colorMixer() {
+  const dots = h('div', { class: 'mix-dots' }), rows = h('div');
+  const choose = color => {
+    D.mix = color;
+    for (const el of [...dots.children, ...rows.children]) el.classList.toggle('on', el.dataset.mix === color);
+  };
+  MIX_COLORS.forEach((color, i) => {
+    const dot = h('button', { title: t('mix_' + color), dataset: { mix: color }, onClick: () => choose(color) });
+    dot.sync = () => dot.classList.toggle('changed', MIX_KEYS[i].some(k => k in D.edits));
+    D.rows['dot_' + color] = dot;
+    dots.append(dot);
+    rows.append(h('div', { class: 'mix-row', dataset: { mix: color } }, MIX_KEYS[i].map((key, part) => editSlider(key, -100, 100, { label: t(['dev_mix_h', 'dev_saturation', 'dev_mix_l'][part]) }))));
+  });
+  rows.querySelectorAll('.slider').forEach(el => el.classList.add('mix-' + el.classList[2].slice(-1)));
+  choose(D.mix || 'red');
+  return [dots, rows];
 }
 
 function developPanel() {
   D.rows = {};
   D.shotFor = null;                              // the new panel's shooting line is still empty
   D.histogram = h('canvas', { class: 'histogram' });
+  const corner = side => h('button', { class: 'warn ' + side, title: `${t('dev_warn_tip')} (J)`, onClick: () => toggleWarnings() });
+  D.warnDark = corner('dark');
+  D.warnLight = corner('light');
   D.shotLine = h('div', { class: 'shot-line' });
-  const cropBody = reveal(false, cropControls());
-  const cropRow = h('div', { class: 'row tappable', title: 'R', onClick: () => startTool('crop') }, icon('crop'), h('span', { class: 'label' }, t('dev_crop')), h('span', { class: 'value' }), icon('chevronRight', 'chev'));
-  cropRow.sync = () => {
-    const e = D.edits, parts = [e.ratio && e.ratio !== 'free' ? e.ratio : e.crop ? t('dev_ratio_free') : '', e.angle ? `${e.angle > 0 ? '+' : ''}${e.angle.toFixed(1)}\u00b0` : ''];
-    cropRow.querySelector('.value').textContent = parts.filter(Boolean).join('  ');
-    cropRow.classList.toggle('on', D.tool === 'crop');
+  const tool = (name, iconName, title, onClick) => h('button', { class: 'btn', id: 'dev-' + name, title, onClick }, icon(iconName), t('dev_' + name));
+  const cropBody = reveal(false, cropControls()), crop = tool('crop', 'crop', `${t('dev_crop_tip')} (R)`, () => startTool('crop'));
+  crop.sync = () => {
+    crop.classList.toggle('on', D.tool === 'crop');
+    crop.classList.toggle('changed', GEOMETRY_KEYS.some(k => k in D.edits));
     cropBody.classList.toggle('open', D.tool === 'crop');
   };
-  D.rows.crop = cropRow;
+  D.rows.crop = crop;
   const pick = h('button', { class: 'btn ghost icon', title: `${t('dev_pick_tip')} (W)`, onClick: () => startTool('pick') }, icon('pipette'));
   const shot = h('button', { class: 'btn ghost', onClick: () => { delete D.edits.temp; delete D.edits.tint; commitEdits(); } }, t('dev_as_shot'));
-  pick.sync = () => { pick.classList.toggle('on', D.tool === 'pick'); shot.disabled = !D.edits.temp; };
+  pick.sync = () => { pick.classList.toggle('on', D.tool === 'pick'); shot.classList.toggle('hidden', !D.edits.temp); };
   D.rows.pick = pick;
-  const lens = switchRow(t('dev_lens'), true, on => { if (on) delete D.edits.lens; else D.edits.lens = false; commitEdits(); }, t('dev_lens_sub'));
+  const lens = switchRow(t('dev_lens'), true, on => { if (on) delete D.edits.lens; else D.edits.lens = false; commitEdits(); });
+  lens.title = t('dev_lens_sub');
   lens.sync = () => { const box = lens.querySelector('input'); box.checked = !!D.info.lens && D.edits.lens !== false; box.disabled = !D.info.lens; };
   D.rows.lens = lens;
-  const tone = (...keys) => h('div', { class: 'card edits' }, keys.map(k => editSlider(k, -100, 100)));
-  const light = tone('contrast', 'highlights', 'shadows', 'whites', 'blacks');
-  light.prepend(editSlider('exposure', -5, 5, { step: 0.05, digits: 2 }));
+  const sliders = (...keys) => keys.map(k => editSlider(k, -100, 100));
   return h('div', { class: 'insp-inner dev-panel' },
-    D.histogram, D.shotLine,
-    h('div', { class: 'sec' }, h('div', { class: 'card' }, cropRow), cropBody),
-    section(t('dev_light'), light),
-    h('div', { class: 'sec' }, disclosure('dev_curve', t('dev_curve'), h('div', { class: 'card' }, curveEditor()), h('div', { class: 'sec-foot' }, t('dev_curve_hint')))),
-    section(t('dev_color'), h('div', { class: 'card edits' }, editSlider('temp', 2000, 15000, { log: true }), editSlider('tint', -150, 150), editSlider('vibrance', -100, 100), editSlider('saturation', -100, 100)),
-      { aside: h('span', { class: 'wb-tools' }, shot, pick) }),
-    h('div', { class: 'sec' }, disclosure('dev_detail', t('dev_detail'), h('div', { class: 'card edits' }, editSlider('sharpen', 0, 150), editSlider('nr_luma', 0, 100), editSlider('nr_color', 0, 100), lens))),
-    h('div', { class: 'sec' }, h('button', { class: 'btn block', id: 'dev-reset', onClick: () => replaceEdits({}) }, icon('undo'), t('dev_reset'))));
+    h('div', { class: 'histo' }, D.histogram, D.warnDark, D.warnLight), D.shotLine,
+    h('div', { class: 'dev-tools' }, tool('auto', 'wand', `${t('dev_auto_tip')} (Ctrl+U)`, autoDevelop), crop, tool('presets', 'bookmark', t('dev_presets_tip'), e => showPresets(e.currentTarget))),
+    cropBody,
+    devGroup('light', [editSlider('exposure', -5, 5, { step: 0.05, fine: 0.01, digits: 2 }), sliders(...LIGHT_KEYS.slice(1))]),
+    devGroup('color', [editSlider('temp', 2000, 15000, { log: true, step: 50, fine: 10 }), editSlider('tint', -150, 150), sliders('vibrance', 'saturation')], [shot, pick]),
+    devGroup('effects', sliders(...DEV_GROUPS.effects)),
+    devGroup('mixer', colorMixer()),
+    devGroup('curve', [curveEditor(), h('div', { class: 'sec-foot' }, t('dev_curve_hint'))]),
+    devGroup('detail', [editSlider('sharpen', 0, 150), editSlider('nr_luma', 0, 100), editSlider('nr_color', 0, 100), lens]),
+    h('button', { class: 'btn ghost block', id: 'dev-reset', onClick: () => replaceEdits({}) }, icon('undo'), t('dev_reset')));
+}
+
+/** Red over areas that are pure white, blue over pure black. */
+function toggleWarnings() {
+  D.warn = !D.warn;
+  D.histogram.parentElement.classList.toggle('warning', D.warn);
+  drawSoon();
 }
 
 /** Inspector content for Develop: built once, then only its values change, so stepping through photos doesn't flicker. */
@@ -789,7 +971,7 @@ function syncDevPanel() {
   D.panel.classList.toggle('waiting', !D.info);
   if (!D.info) return;
   for (const row of Object.values(D.rows)) row.sync();
-  $('#dev-reset', D.panel).disabled = !Object.keys(D.edits).length;
+  $('#dev-reset', D.panel).classList.toggle('hidden', !Object.keys(D.edits).length);
   if (D.shotFor === D.path) return;
   const path = D.shotFor = D.path;
   D.shotLine.textContent = '\u00a0';
@@ -813,7 +995,7 @@ function developActions() {
     tool('copy', `${t('dev_copy')} (Ctrl+C)`, ready, copyEdits),
     tool('paste', `${tn('dev_paste_n', n)} (Ctrl+V)`, ready && D.clip, pasteEdits),
     h('button', { class: 'btn danger', title: `${t('move_to_bin')} (Delete)`, onClick: () => deleteItems('develop', selectedItems().map(i => i.path)) }, icon('trash'), n > 1 ? String(n) : null),
-    h('button', { id: 'export-btn', class: 'btn primary', disabled: !!S.task, title: `${t('dev_export_tip')} (Ctrl+Enter)`, onClick: exportDeveloped }, h('span', { class: 'lbl' }, icon('share'), tn('export_n', n))),
+    h('button', { id: 'export-btn', class: 'btn primary', disabled: !!S.task, title: `${t('dev_export_tip')} (Ctrl+Enter)`, onClick: () => exportDeveloped() }, h('span', { class: 'lbl' }, icon('share'), tn('export_n', n))),
   ];
 }
 
@@ -823,20 +1005,30 @@ function developKey(e, key, ctrl) {
   if (ctrl && key === 'y') { undoEdit(true); return true; }
   if (ctrl && key === 'c') { copyEdits(); return true; }
   if (ctrl && key === 'v') { pasteEdits(); return true; }
+  if (ctrl && key === 'u') { autoDevelop(); return true; }
   if (ctrl) return false;
   if (D.tool && e.key === 'Escape') { endTool(true); return true; }
   if (D.tool && e.key === 'Enter') { endTool(); return true; }
   if (key === 'r') { startTool('crop'); return true; }
   if (key === 'w') { startTool('pick'); return true; }
   if (key === 'c') { setBefore(true); return true; }
+  if (e.key === '\\') { setBefore(!D.before); return true; }
+  if (key === 'j') { toggleWarnings(); return true; }
+  if (key === 'p') { flagSelected(e.shiftKey || null); if (e.shiftKey && S.sel.develop.size < 2) moveFocus(1, 0, false); return true; }
+  if (key === 'u') { flagSelected(false); return true; }
   if (e.key === ' ' || e.key === 'Enter') { toggleZoom(); return true; }
   return false;
 }
 
 const breathe = () => new Promise(r => { const c = new MessageChannel(); c.port1.onmessage = r; c.port2.postMessage(0); });   // (timers stall in a minimised window)
 
-async function exportDeveloped() {
-  const items = selectedItems('develop');
+/** Flag the selected photos, or take the flags away when all of them have one. on: true or false to decide it. */
+function flagSelected(on = null) {
+  const paths = selectedItems('develop').map(i => i.path);
+  setFlags(paths, on ?? !allFlagged(paths));
+}
+
+async function exportDeveloped(items = selectedItems('develop')) {
   if (!items.length || S.view !== 'develop') return;
   if (S.task) { toast(t('busy'), { kind: 'info' }); return; }
   const begun = await call('begin_develop_export');
@@ -852,7 +1044,7 @@ async function exportDeveloped() {
   let ahead = null;                              // the next photo decodes while this one is being saved
   const progress = (done, name) => { S.task = { kind: 'develop', done: Math.floor(done), total, fraction: done / total, name }; updateExportProgress(); };
   progress(0, items[0].name);
-  if (S.view === 'develop') renderToolbar();
+  if (S.view === 'develop') { renderToolbar(); renderFlagBar(); }
   try {
     await saving;
     for (let i = 0; i < total && !job.cancelled; i++) {
@@ -884,6 +1076,7 @@ async function exportDeveloped() {
     D.exporting = null;
     S.task = null;
     await call('end_develop_export');
+    if (S.view === 'develop') renderFlagBar();
   }
   if (S.view === 'develop') { refreshTileStates(); renderToolbar(); }
   if (outputs.length) toast(tn('dev_exported', outputs.length), { action: { label: t('view'), fn: () => showAndSelect('edited', outputs) } });

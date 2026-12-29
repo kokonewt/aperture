@@ -103,7 +103,7 @@ const S = {
   view: 'edited', mode: 'frame', filter: 'all', developFilter: 'all', exportFilter: 'all', lineup: [],
   lists: {}, meta: {}, counts: {}, sel: {}, anchor: {}, focus: {},
   title: '', stitchOrder: [], task: null, sd: null, info: null, details: null,
-  overlays: [], ui: {}, fresh: new Set(),
+  overlays: [], ui: {}, fresh: new Set(), presets: [],
 };
 for (const v of LIB_VIEWS) { S.lists[v] = []; S.sel[v] = new Set(); S.anchor[v] = null; S.focus[v] = null; }
 
@@ -113,6 +113,7 @@ const isWorkView = (v = S.view) => WORK_VIEWS.includes(v) && S.paths.root_ok;
 function visibleItems(view = S.view) {
   const items = S.lists[view] || [];
   if (view === 'exports' && S.exportFilter === 'left') return items.filter(i => !lineupNumber(i.name));
+  if (view === 'develop' && S.developFilter === 'flagged') return items.filter(i => i.flagged);
   if (view === 'develop' && S.developFilter !== 'all') return items.filter(i => (S.developFilter === 'done') === !!i.done);
   if (view !== 'edited' || S.filter === 'all') return items;
   const ratio = S.settings.ratio;

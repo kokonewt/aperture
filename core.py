@@ -1695,7 +1695,7 @@ def execute_transfer(plan, nef_dir=None, progress=None, should_cancel=None):
 # ----------------------------------------------------------------------
 
 def list_raws(nef_dir=None, edited_dir=None):
-    """RAW photos, newest first, with when each was last edited (0 = never) and whether Edited has an export of it."""
+    """RAW photos, newest first: when each was last edited (0 = never), whether Edited has an export of it, whether it is flagged."""
     nef_dir = Path(nef_dir or NEF_DIR)
     edited_dir = Path(edited_dir or get_edited_dir())
     edited_at = {}
@@ -1705,9 +1705,15 @@ def list_raws(nef_dir=None, edited_dir=None):
     # DSC_0101.JPG, DSC_0101-2.JPG...: Lightroom and Aperture number further exports the same way.
     done = {re.sub(r"-\d+$", "", p.stem.lower()) for p in list_files_with_ext(edited_dir, IMAGE_EXTENSIONS)}
     entries = list_photos(nef_dir, extensions=RAW_EXTENSIONS)
+    try:
+        flagged = rawfile.load_flags(nef_dir)
+    except rawfile.RawError as e:                # the photos still list; flagging one reports the problem
+        print(e)
+        flagged = set()
     for e in entries:
         stem = e["stem"].lower()
         e["edited_at"] = edited_at.get(stem, 0)
+        e["flagged"] = stem in flagged
         e["done"] = stem in done
     return entries
 

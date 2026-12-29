@@ -25,7 +25,8 @@ Layout, from left to right: **rail** (views) | **library panel** (photo list, re
 | [ui/js/library.js](../ui/js/library.js) | Rail, library panel (tiles, selection, filter, zoom, resizer), list loading and deletion. |
 | [ui/js/canvas.js](../ui/js/canvas.js) | Toolbar, the canvas stage (morphing frame, cross-fade, compare), live preview, empty-state guides, full-screen viewer. |
 | [ui/js/gl.js](../ui/js/gl.js) | The RAW developer: a WebGL2 `Developer` that turns decoded values into the finished picture. Preview, thumbnails, histogram and export all use it, so they match. |
-| [ui/js/develop.js](../ui/js/develop.js) | The Develop view: canvas with zoom, crop and white-balance tools, sliders, curve, histogram, undo, copy/paste and export. State is in `D`. |
+| [ui/js/auto.js](../ui/js/auto.js) | Auto (light) and Auto Level: pure calculations on small renders, no DOM. |
+| [ui/js/develop.js](../ui/js/develop.js) | The Develop view: canvas with zoom, crop and white-balance tools, grouped sliders, colour mixer, curve, histogram with clipping warnings, presets, undo, copy/paste and export. State is in `D`. |
 | [ui/js/inspector.js](../ui/js/inspector.js) | Frame / Stitch / Info inspectors and the Exports details panel, plus the map sheet. |
 | [ui/js/pages.js](../ui/js/pages.js) | Full-width pages (Welcome, Import, Settings) and the first-run tour. |
 | [ui/js/main.js](../ui/js/main.js) | Boot, theme and layout, view/mode switching, Python event handlers, keyboard shortcuts, drag and drop. |
@@ -34,7 +35,7 @@ Layout, from left to right: **rail** (views) | **library panel** (photo list, re
 | [locales/en.json](../locales/en.json), [locales/jp.json](../locales/jp.json) | UI strings. Keys ending `_one` are English singular forms; `{name}` placeholders must match between languages. |
 
 ### Folder layout (derived from the user-chosen root)
-- `ROOT/100NZ502/NEFs`: RAW files, with Aperture's edits beside them as `<name>.aperture.json`. `ROOT/100NZ502` itself may hold camera JPGs from earlier versions.
+- `ROOT/100NZ502/NEFs`: RAW files, with Aperture's edits beside them as `<name>.aperture.json`. `ROOT/100NZ502` itself may hold camera JPGs from earlier versions. The flagged photos of the folder are in `aperture-flags.json`.
 - `ROOT/Edited`: finished photos from Develop or Lightroom; framed output in `ROOT/Edited/Bordered`; numbered post sets in `ROOT/Edited/Posts/<date>`
 - The SD card is found by scanning removable drives for `DCIM/100NZ502`.
 
@@ -52,7 +53,7 @@ Settings live in `%USERPROFILE%/AppData/Local/Aperture/settings.json` (`core.loa
 - Save JPEGs with `core.save_jpeg_with_metadata()` so EXIF carries over to output files.
 - Output names are fixed: `{stem}{_45|_1191|_169|_11}[_Postcard|_Instant|...][_Stamped][_cmp]{ext}` and `DSC_{num}_Stacked[_cmp].jpg`. The Edited view's "exported" badges depend on them.
 - SD import copies NEFs only, in order, and writes to `<name>.part` first, so an interrupted import leaves no half-copied photo and the next one carries on. New means numbered after the newest NEF or JPG on this PC.
-- Deleting in Develop takes the NEF, its `.aperture.json` and the camera's JPG of the same shot. Lightroom's files (`.xmp`, `.acr`) are never touched.
+- Deleting in Develop takes the NEF, its `.aperture.json` its flag and the camera's JPG of the same shot. Lightroom's files (`.xmp`, `.acr`) are never touched.
 - Deleting goes to the Recycle Bin (`core.send_to_recycle_bin`); deleting permanently needs a second confirmation in the UI.
 - Metadata editing only supports JPG/JPEG.
 
@@ -60,7 +61,11 @@ Settings live in `%USERPROFILE%/AppData/Local/Aperture/settings.json` (`core.loa
 - Never write to a NEF. Edits are sparse: only values that differ from the default are stored, and an unedited photo has no `.aperture.json`. Add a new setting to `raw.normalize_edits` and `raw.default_edits`, a shader uniform in `gl.js` and a slider in `developPanel()`.
 - `GEOMETRY_KEYS` (crop, angle, turns, ratio) belong to one photo and are never pasted onto others.
 - Decoding: Nikon's High Efficiency NEFs go through `ticoraw` (to an in-memory DNG), then `rawpy` rebuilds full colour. Other NEFs go straight to `rawpy`. Both load lazily, so the rest of the app works without them; [tools/install_raw.bat](../tools/install_raw.bat) installs them.
-- Render steps in `gl.js`: `linear` once per photo, then per view `detail()` (lens, crop, noise, sharpening; cached until one of them changes) and `finish` (white balance, tone, colour; every slider move).
+- Render steps in `gl.js`: `linear` once per photo, then per view `detail()` (lens, crop, noise, sharpening; cached until one of them changes) and `finish` (white balance, texture, clarity, dehaze, vignette, tone, colour, mixer; every slider move). Clarity and dehaze compare with a blurred copy of the whole photo (`surroundings()`, `around()`), which is drawn only when they are used, so export tiles show no seams.
+- The colour mixer is 24 flat keys, `mix_<colour>_<h|s|l>` (`MIX_COLORS` in `gl.js`, `EDIT_RANGES` in `raw.py`). A slider belongs to a group in `DEV_GROUPS`, which gives the group its dot and its reset button.
+- `LIGHT_GOAL` in `auto.js` is fitted to the owner's finished photos, so Auto is gentle on purpose. Auto Level measures twice and gives up when the turned photo still looks tilted: a wrong turn is worse than none.
+- Flags (`raw.set_flags`, `library.js`) mark photos for a bulk export. Changing the filter deselects photos that drop out of the list. An unreadable flags file is never overwritten.
+- Presets hold a look without crop, in `presets.json` beside `settings.json` (older versions drop settings they don't know). Applying one merges it into the photo's edits; pasting replaces them.
 - Shrunk previews sample `clean()`, a copy with noise already reduced at the photo's own resolution. Reducing noise after shrinking would blur detail that the export keeps.
 - Colours stay linear Rec. 2020 until the tone curve. Don't clip values below zero before noise reduction: that turns dark high-ISO areas magenta.
 - TicoRAW is a patented format and `ticoraw` is published as source only. Don't commit its compiled package, and check the licensing before sharing a build that contains it.
@@ -91,5 +96,6 @@ python test_details.py <jpg>     # quick EXIF and stamp-font check
 - Change colours through the CSS variables in `styles.css` (`--accent` and friends), not inline. Accents are chosen in Settings (`sun`, `coral`, `mint`, `sky`, `violet`, `graphite`; see `core.ACCENTS`).
 - Motion: animate only `transform`/`opacity` (and the canvas frame's size), keep durations at or under `--t3` (280ms), ease out, and don't animate repeated keyboard actions. `prefers-reduced-motion` turns motion off globally. The print effects in `print.js` are the one exception to the duration limit: they are decoration, must never block input or work, and stop as soon as the canvas changes (`cancelPrint()`).
 - Sliders show their effect while dragging: pass `onScrub` to `sliderRow` and call `scrubSetting()`, which renders with unsaved values; `onCommit` saves on release.
+- Slider handles are 4 px wide everywhere (`KNOB` in `develop.js` must match `.slider` in `styles.css`). `editSlider` handles the pointer itself: Shift moves a fifth as far, and the number can be typed, dragged or stepped with the arrow keys.
 - Never leave a pane blank: an empty list or empty selection shows a guide with the next step as a button.
 - Use `h()`/`add()`/`fill()` to build DOM; they skip `null`/`false` children. `replaceChildren`/`append` would print them as text.

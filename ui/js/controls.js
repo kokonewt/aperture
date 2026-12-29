@@ -109,12 +109,14 @@ function ratioPicker(value, onChange) {
 function pushOverlay(entry) { S.overlays.push(entry); }
 function popOverlay(entry) { S.overlays = S.overlays.filter(o => o !== entry); }
 
-function confirmDialog({ title, message = '', confirm = t('ok'), cancel = t('cancel'), destructive = false }) {
+/** Resolves to true, false (cancelled) or, when there is a second choice (alt: a label), 'alt'. */
+function confirmDialog({ title, message = '', confirm = t('ok'), cancel = t('cancel'), alt = null, destructive = false }) {
   return new Promise(resolve => {
     const scrim = h('div', { class: 'scrim' });
     const finish = value => { leave(scrim); leave(box); popOverlay(entry); resolve(value); };
     const buttons = [];
     if (cancel) buttons.push(h('button', { class: 'btn', onClick: () => finish(false) }, cancel));
+    if (alt) buttons.push(h('button', { class: 'btn', onClick: () => finish('alt') }, alt));
     const okBtn = h('button', { class: 'btn ' + (destructive ? 'danger solid' : 'primary'), onClick: () => finish(true) }, confirm);
     buttons.push(okBtn);
     const box = h('div', { class: 'dialog', role: 'alertdialog' },
@@ -133,11 +135,29 @@ function confirmDialog({ title, message = '', confirm = t('ok'), cancel = t('can
   });
 }
 
-function showMenu(anchor, items, { align = 'left', header = null } = {}) {
+/** Ask for a short text. option: a switch below it. Resolves to {text, option} or null. */
+function promptDialog({ title, placeholder = '', confirm = t('save'), option = null }) {
+  return new Promise(resolve => {
+    const scrim = h('div', { class: 'scrim' }), input = h('input', { type: 'text', placeholder, maxlength: 60, spellcheck: 'false' });
+    let on = false;
+    const finish = ok => { const text = input.value.trim(); if (ok && !text) { input.focus(); return; } leave(scrim); leave(box); popOverlay(entry); resolve(ok ? { text, option: on } : null); };
+    const box = h('div', { class: 'dialog', role: 'dialog' }, h('div', { class: 'title' }, title), h('div', { class: 'field' }, input),
+      option ? h('div', { class: 'card dialog-option' }, switchRow(option, false, v => { on = v; })) : null,
+      h('div', { class: 'actions' }, h('button', { class: 'btn', onClick: () => finish(false) }, t('cancel')), h('button', { class: 'btn primary', onClick: () => finish(true) }, confirm)));
+    scrim.addEventListener('click', () => finish(false));
+    const entry = { onKey: e => { if (e.key === 'Escape') { e.preventDefault(); finish(false); } else if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); finish(true); } } };
+    pushOverlay(entry);
+    $('#overlay-root').append(scrim, box);
+    input.focus();
+  });
+}
+
+/** items: {label, icon, action, checked, disabled, destructive, keepOpen; onHover(on) while the pointer is over it; onRemove() adds an x}. */
+function showMenu(anchor, items, { align = 'left', header = null, onClose = null } = {}) {
   closeMenus();
   const menu = h('div', { class: 'menu', role: 'menu' });
   const entry = { menu, onKey: e => { if (e.key === 'Escape') { e.preventDefault(); close(); } } };
-  const close = () => { menu.remove(); popOverlay(entry); document.removeEventListener('pointerdown', outside, true); };
+  const close = () => { menu.remove(); popOverlay(entry); document.removeEventListener('pointerdown', outside, true); if (onClose) onClose(); };
   entry.close = close;
   const outside = e => { if (!menu.contains(e.target)) close(); };
   const fill = list => {
@@ -148,7 +168,9 @@ function showMenu(anchor, items, { align = 'left', header = null } = {}) {
       const el = h('div', { class: 'menu-item' + (item.destructive ? ' destructive' : '') + (item.disabled ? ' disabled' : ''), role: 'menuitem' },
         item.checked !== undefined ? h('span', { class: 'tick' }, item.checked ? icon('check') : null) : null,
         h('span', { class: 'lbl', style: item.style || null }, item.label),
-        item.icon ? icon(item.icon, 'end') : null);
+        item.icon ? icon(item.icon, 'end') : null,
+        item.onRemove ? h('button', { class: 'menu-x', title: t('delete'), onClick: e => { e.stopPropagation(); fill(item.onRemove()); } }, icon('x')) : null);
+      if (item.onHover) { el.addEventListener('pointerenter', () => item.onHover(true)); el.addEventListener('pointerleave', () => item.onHover(false)); }
       el.addEventListener('click', () => {
         const next = item.action && item.action();
         if (item.keepOpen && Array.isArray(next)) fill(next);

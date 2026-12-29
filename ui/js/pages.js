@@ -123,6 +123,7 @@ function renderSettings() {
     ['Ctrl+B', t('sc_panel')], ['Ctrl+= / \u2212', t('sc_zoom')], ['F5', t('sc_refresh')],
     ['P', t('sc_pick')], ['Alt+\u2190 \u2192', t('sc_reorder')], ['Ctrl+Z', t('sc_undo')], ['Ctrl+,', t('sc_settings')],
     ['Space', t('sc_dev_zoom')], ['R', t('sc_dev_crop')], ['W', t('sc_dev_pick')], [t('hold') + ' C', t('sc_dev_before')], ['Ctrl+C \u00b7 Ctrl+V', t('sc_dev_copy')],
+    ['P \u00b7 Shift+P', t('sc_dev_flag')], ['Ctrl+Shift+E', t('sc_dev_flag_export')], ['Ctrl+U', t('sc_dev_auto')], ['J', t('sc_dev_warn')], ['Shift+' + t('sc_drag'), t('sc_dev_slider')],
   ];
   return h('div', { class: 'page' },
     h('h1', { class: 'page-title' }, t('nav_settings')),
