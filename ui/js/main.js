@@ -5,6 +5,7 @@ async function boot() {
   const b = await api().bootstrap();
   S.settings = b.settings; S.paths = b.paths; S.fonts = b.fonts; S.ratios = b.ratios; S.formats = b.formats;
   S.lineup = b.settings.lineup || [];
+  S.token = b.token;
   S.detailKeys = b.detail_keys; S.postcards = b.postcards; S.version = b.version;
   if (b.busy) S.task = { kind: b.busy, fraction: 0, done: 0, total: 0, name: '' };
   if (b.dropped && b.dropped.length) S.view = 'dropped';
@@ -24,7 +25,7 @@ async function boot() {
 }
 
 async function refreshEverything() {
-  await Promise.all([loadCounts(), loadList(S.view), refreshSd(false), refreshRaws()]);
+  await Promise.all([loadCounts(), loadList(S.view), refreshSd(false)]);
   selectFirstPhoto();
   renderAll();
 }
@@ -54,6 +55,7 @@ function applyTheme() {
   const root = document.documentElement;
   root.dataset.theme = dark ? 'dark' : 'light';
   root.dataset.accent = S.settings.accent || 'sun';
+  if (S.view === 'develop') drawSoon();
   call('set_appearance', dark, dark ? '#161618' : '#f8f8f6');
 }
 
@@ -68,7 +70,8 @@ function applyLayout() {
 }
 
 function renderAll() {
-  tiles.clear();          // cached tiles hold translated text
+  tiles.clear();          // cached tiles and controls hold translated text
+  D.panel = null;
   S.ui.modeSeg = null;    // so the mode switch is rebuilt with current labels
   document.querySelectorAll('[data-i18n]').forEach(el => { el.textContent = t(el.dataset.i18n); });
   applyLayout();
@@ -87,7 +90,7 @@ async function guardInfo() {
   return ok;
 }
 
-const listSig = view => (S.lists[view] || []).map(i => `${i.path}|${i.mtime}|${(i.exported || []).join(',')}|${i.has_raw ? 1 : 0}`).join('\n');
+const listSig = view => (S.lists[view] || []).map(i => `${i.path}|${i.mtime}|${(i.exported || []).join(',')}|${i.thumb}|${i.done ? 1 : 0}`).join('\n');
 
 async function setView(view) {
   if (S.view === view) return;
@@ -114,7 +117,7 @@ async function setView(view) {
     if (S.view === view && listSig(view) !== before) { renderPanel(); renderToolbar(); renderCanvas(); renderInspector(); }
   }
   if (view === 'import') {
-    await Promise.all([refreshSd(false), refreshRaws()]);
+    await refreshSd(false);
     if (S.view === 'import') renderCanvas();
     renderRail();
   }
@@ -142,12 +145,12 @@ async function setSetting(patch, { rerender = true, preview = true } = {}) {
   if (res) S.settings = res;
 }
 
-async function showExportsAndSelect(outputs) {
-  await setView('exports');
-  await loadList('exports');
-  const present = new Set((S.lists.exports || []).map(i => i.path));
+async function showAndSelect(view, outputs) {
+  await setView(view);
+  await loadList(view);
+  const present = new Set(visibleItems(view).map(i => i.path));
   const paths = outputs.filter(p => present.has(p));
-  if (paths.length && S.view === 'exports') {
+  if (paths.length && S.view === view) {
     renderPanel();
     selectPaths(paths);
     revealPath(paths[0]);
@@ -188,23 +191,23 @@ const handlers = {
       const n = r.outputs.length;
       for (const path of r.outputs) S.fresh.add(path);
       finishPrint(n > 0).then(() => {
-        if (n) toast(tn('exported_n', n), { action: { label: t('view'), fn: () => showExportsAndSelect(r.outputs) } });
+        if (n) toast(tn('exported_n', n), { action: { label: t('view'), fn: () => showAndSelect('exports', r.outputs) } });
         if (r.failures.length) confirmDialog({ title: tn('n_failed', r.failures.length), message: r.failures.slice(0, 8).join('\n'), cancel: null });
       });
       reload(['exports']);
     } else if (kind === 'import') {
       const r = p.result || {};
-      if (r.cancelled) toast(t('import_cancelled', { jpgs: r.jpgs, raws: r.nefs }), { kind: 'info' });
-      else toast(t('import_done', { jpgs: r.jpgs, raws: r.nefs }), { action: { label: t('nav_captures'), fn: () => setView('captures') } });
+      if (r.cancelled) toast(tn('import_cancelled', r.nefs), { kind: 'info' });
+      else toast(tn('import_done', r.nefs), { action: { label: t('nav_develop'), fn: () => setView('develop') } });
       if (r.failures.length) confirmDialog({ title: tn('n_failed', r.failures.length), message: r.failures.slice(0, 8).join('\n'), cancel: null });
-      refreshSd(false).then(() => reload(['captures', 'raws']));
+      refreshSd(false).then(() => reload(['develop']));
     }
-    if (isWorkView()) renderToolbar();
+    if (isWorkView() || S.view === 'develop') renderToolbar();
     if (S.view === 'import') renderCanvas();
   },
   folders(p) {
     for (const v of p.changed || []) pendingFolderReload.add(v);
-    if ((p.changed || []).includes('captures') || (p.changed || []).includes('raws')) refreshSd(false).then(renderRail);
+    if ((p.changed || []).includes('develop')) refreshSd(false).then(renderRail);
     flushFolderReload();
   },
   async sd() {
@@ -243,11 +246,11 @@ function bindGlobalEvents() {
     if (e.key === 'F5' || (ctrl && key === 'r')) {
       e.preventDefault();
       if (isLibView()) reload([S.view]);
-      else if (S.view === 'import') Promise.all([refreshSd(false), refreshRaws()]).then(() => { renderCanvas(); renderRail(); });
+      else if (S.view === 'import') refreshSd(false).then(() => { renderCanvas(); renderRail(); });
       return;
     }
     if (ctrl && ['1', '2', '3'].includes(e.key)) { e.preventDefault(); setMode(MODES[Number(e.key) - 1]); return; }
-    if (ctrl && e.key === 'Enter') { e.preventDefault(); if (S.view === 'exports') saveLineup(); else runExport(); return; }
+    if (ctrl && e.key === 'Enter') { e.preventDefault(); if (S.view === 'exports') saveLineup(); else if (S.view === 'develop') exportDeveloped(); else runExport(); return; }
     if (ctrl && key === 's') { e.preventDefault(); saveInfo(); return; }
     if (ctrl && e.key === ',') { e.preventDefault(); setView('settings'); return; }
     if (ctrl && key === 'b') { e.preventDefault(); if (isLibView()) togglePanel(); return; }
@@ -261,6 +264,7 @@ function bindGlobalEvents() {
     }
     if (typing) { if (e.key === 'Escape') e.target.blur(); return; }
     if (!isLibView()) return;
+    if (S.view === 'develop' && S.sel.develop.size && developKey(e, key, ctrl)) { e.preventDefault(); return; }
     if (ctrl && key === 'a') { e.preventDefault(); guardInfo().then(ok => ok && selectAll()); return; }
     if (e.key === 'Escape') { guardInfo().then(ok => ok && clearSelection()); return; }
     if (S.view === 'exports') {
@@ -283,9 +287,11 @@ function bindGlobalEvents() {
     if (e.key === 'Delete' && S.sel[S.view].size && S.view !== 'dropped') { e.preventDefault(); deleteItems(S.view, [...S.sel[S.view]]); }
   });
   document.addEventListener('keyup', e => {
-    if (e.key.toLowerCase() === 'c' && S.ui.stage) S.ui.stage.root.classList.remove('comparing');
+    if (e.key.toLowerCase() !== 'c') return;
+    if (S.ui.stage) S.ui.stage.root.classList.remove('comparing');
+    if (D.root) setBefore(false);
   });
-  window.addEventListener('blur', () => { if (S.ui.stage) S.ui.stage.root.classList.remove('comparing'); });
+  window.addEventListener('blur', () => { if (S.ui.stage) S.ui.stage.root.classList.remove('comparing'); if (D.root) setBefore(false); });
 
   $('#panel').addEventListener('pointerdown', () => { S.ui.exportsFocus = 'library'; }, true);
   for (const id of ['#canvas', '#lineup']) $(id).addEventListener('pointerdown', () => { S.ui.exportsFocus = 'post'; }, true);

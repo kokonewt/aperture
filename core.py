@@ -21,6 +21,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 import formats
 import places
+import raw as rawfile
 
 try:
     import piexif
@@ -101,6 +102,10 @@ def _scan_files(directory, extensions):
         return []
 
 
+def is_raw(path):
+    return os.path.splitext(str(path))[1].lower() in RAW_EXTENSIONS
+
+
 def _draft_long_side(src, max_side):
     """Let libjpeg decode at 1/2, 1/4 or 1/8 scale while the long side stays >= max_side.
 
@@ -121,6 +126,8 @@ def open_image_upright(path, max_side=None):
 
     max_side allows decoding at reduced resolution (the result's long side is still >= max_side).
     """
+    if is_raw(path):
+        return rawfile.open_preview(path, max_side or 1 << 16)
     with Image.open(path) as src:
         _draft_long_side(src, max_side)
         img = ImageOps.exif_transpose(src)  # always returns a loaded copy
@@ -552,7 +559,13 @@ def get_photo_details(filepath):
     }
 
     raw = None
-    if piexif is not None:  # piexif is more reliable for Nikon files
+    if is_raw(filepath):
+        try:
+            raw = rawfile.exif_fields(filepath)
+        except (OSError, rawfile.RawError) as e:
+            print(f"Error reading {filepath}: {e}")
+            return details
+    if raw is None and piexif is not None:  # piexif is more reliable for Nikon files
         try:
             raw = _read_raw_exif_piexif(filepath)
         except Exception as e:
@@ -1585,11 +1598,7 @@ def folder_signature(directory, extensions=IMAGE_EXTENSIONS):
 
 def make_thumbnail(path, size):
     """Small upright RGB copy of an image, decoded at reduced resolution where possible."""
-    with Image.open(path) as src:
-        _draft_long_side(src, size)
-        img = ImageOps.exif_transpose(src)
-    if img.mode != "RGB":
-        img = img.convert("RGB")
+    img = open_image_upright(path, max_side=size)
     img.thumbnail((size, size), Image.Resampling.LANCZOS)
     return img
 
@@ -1605,17 +1614,20 @@ def encode_jpeg(image, quality=85):
 # Import from SD card
 # ----------------------------------------------------------------------
 
-def plan_transfer(sd_path, work_dir=None):
-    """Work out which JPGs (newer than the newest local JPG) and matching NEFs to copy."""
+def plan_transfer(sd_path, work_dir=None, nef_dir=None):
+    """Work out which RAW files are new, i.e. numbered after the newest photo on this PC.
+
+    JPGs count as "on this PC" too: earlier versions imported them, and a photo that was deleted
+    from Develop must not come back because only its JPG was newer.
+    """
     sd_path = Path(sd_path)
-    work_dir = Path(work_dir or WORK_DIR)
-    local_jpgs = list_files_with_ext(work_dir, JPEG_EXTENSIONS)
-    newest_local = max((p.name for p in local_jpgs), default=None)
-    sd_jpgs = list_files_with_ext(sd_path, JPEG_EXTENSIONS)
-    sd_nefs = list_files_with_ext(sd_path, RAW_EXTENSIONS)
-    jpgs = sorted((p for p in sd_jpgs if newest_local is None or p.name > newest_local), key=lambda p: p.name)
-    stems = {p.stem for p in jpgs}
-    nefs = sorted((p for p in sd_nefs if p.stem in stems), key=lambda p: p.name)
+    local = (list_files_with_ext(Path(nef_dir or NEF_DIR), RAW_EXTENSIONS)
+             + list_files_with_ext(Path(work_dir or WORK_DIR), JPEG_EXTENSIONS))
+    newest_local = max((p.stem for p in local), default=None)
+
+    def new_files(extensions):
+        found = list_files_with_ext(sd_path, extensions)
+        return sorted((p for p in found if newest_local is None or p.stem > newest_local), key=lambda p: p.name)
 
     def size_of(p):
         try:
@@ -1623,60 +1635,49 @@ def plan_transfer(sd_path, work_dir=None):
         except OSError:
             return 0
 
+    nefs = new_files(RAW_EXTENSIONS)
+    stems = {p.stem for p in nefs}
     return {
         "sd_path": sd_path,
         "newest_local": newest_local,
-        "jpgs": jpgs,
         "nefs": nefs,
-        "total_bytes": sum(size_of(p) for p in jpgs + nefs),
-        "first": jpgs[0].name if jpgs else None,
-        "last": jpgs[-1].name if jpgs else None,
+        "jpg_only": sum(1 for p in new_files(JPEG_EXTENSIONS) if p.stem not in stems),   # shot without RAW: not imported
+        "total_bytes": sum(size_of(p) for p in nefs),
+        "first": nefs[0].name if nefs else None,
+        "last": nefs[-1].name if nefs else None,
     }
 
 
-def execute_transfer(plan, work_dir=None, nef_dir=None, progress=None, should_cancel=None):
+def execute_transfer(plan, nef_dir=None, progress=None, should_cancel=None):
     """Copy a planned transfer. Returns counts, failures and whether it was cancelled.
 
-    Each NEF is copied before its JPG, and every file is written as <name>.part first,
-    so an interrupted import never leaves a half-copied or JPG-without-RAW file behind
-    (the next import starts after the newest *complete* local JPG).
+    Files are copied in order and written as <name>.part first, so an interrupted import leaves no
+    half-copied photo behind and the next one carries on where it stopped.
     """
-    work_dir = Path(work_dir or WORK_DIR)
     nef_dir = Path(nef_dir or NEF_DIR)
-    work_dir.mkdir(parents=True, exist_ok=True)
     nef_dir.mkdir(parents=True, exist_ok=True)
-
-    nefs_by_stem = {}
-    for nef in plan["nefs"]:
-        nefs_by_stem.setdefault(nef.stem, []).append(nef)
-    jobs = []
-    for jpg in plan["jpgs"]:
-        jobs += [(nef, nef_dir, "nef") for nef in nefs_by_stem.get(jpg.stem, [])]
-        jobs.append((jpg, work_dir, "jpg"))
-
     sizes = []
-    for source, _, _ in jobs:
+    for source in plan["nefs"]:
         try:
             sizes.append(source.stat().st_size)
         except OSError:
             sizes.append(0)
-    total_bytes = max(1, sum(sizes))
-    copied_bytes = 0
-    counts = {"jpg": 0, "nef": 0}
+    total, total_bytes = len(plan["nefs"]), max(1, sum(sizes))
+    copied = copied_bytes = 0
     failures = []
     cancelled = False
-    for index, ((source, target_dir, kind), size) in enumerate(zip(jobs, sizes)):
+    for index, (source, size) in enumerate(zip(plan["nefs"], sizes)):
         if should_cancel and should_cancel():
             cancelled = True
             break
         if progress:
-            progress(index, len(jobs), copied_bytes, total_bytes, source.name)
-        target = target_dir / source.name
+            progress(index, total, copied_bytes, total_bytes, source.name)
+        target = nef_dir / source.name
         partial = target.with_name(target.name + ".part")
         try:
             shutil.copy2(str(source), str(partial))
             os.replace(partial, target)
-            counts[kind] += 1
+            copied += 1
         except Exception as e:
             failures.append(f"{source.name}: {e}")
             try:
@@ -1685,32 +1686,38 @@ def execute_transfer(plan, work_dir=None, nef_dir=None, progress=None, should_ca
                 pass
         copied_bytes += size
     if progress and not cancelled:
-        progress(len(jobs), len(jobs), total_bytes, total_bytes, "")
-    return {"jpgs": counts["jpg"], "nefs": counts["nef"], "failures": failures, "cancelled": cancelled}
+        progress(total, total, total_bytes, total_bytes, "")
+    return {"nefs": copied, "failures": failures, "cancelled": cancelled}
 
 
 # ----------------------------------------------------------------------
-# RAW (NEF) housekeeping
+# RAW files in Develop
 # ----------------------------------------------------------------------
 
-def find_orphan_raws(work_dir=None, nef_dir=None):
-    """NEFs whose JPG has been deleted from the captures folder. Returns (orphans, kept_count)."""
-    work_dir = Path(work_dir or WORK_DIR)
+def list_raws(nef_dir=None, edited_dir=None):
+    """RAW photos, newest first, with when each was last edited (0 = never) and whether Edited has an export of it."""
     nef_dir = Path(nef_dir or NEF_DIR)
-    jpg_stems = {p.stem.lower() for p in list_files_with_ext(work_dir, JPEG_EXTENSIONS)}
-    nefs = list_files_with_ext(nef_dir, RAW_EXTENSIONS)
-    orphans = sorted((p for p in nefs if p.stem.lower() not in jpg_stems), key=lambda p: p.name)
-    return orphans, len(nefs) - len(orphans)
+    edited_dir = Path(edited_dir or get_edited_dir())
+    edited_at = {}
+    for entry in _scan_files(nef_dir, (".json",)):
+        if entry.name.lower().endswith(rawfile.SIDECAR_SUFFIX):
+            edited_at[entry.name.lower()[:-len(rawfile.SIDECAR_SUFFIX)]] = entry.stat().st_mtime
+    # DSC_0101.JPG, DSC_0101-2.JPG...: Lightroom and Aperture number further exports the same way.
+    done = {re.sub(r"-\d+$", "", p.stem.lower()) for p in list_files_with_ext(edited_dir, IMAGE_EXTENSIONS)}
+    entries = list_photos(nef_dir, extensions=RAW_EXTENSIONS)
+    for e in entries:
+        stem = e["stem"].lower()
+        e["edited_at"] = edited_at.get(stem, 0)
+        e["done"] = stem in done
+    return entries
 
 
-def raw_stems(nef_dir=None):
-    return {p.stem.lower() for p in list_files_with_ext(Path(nef_dir or NEF_DIR), RAW_EXTENSIONS)}
-
-
-def raws_for(jpg_paths, nef_dir=None):
-    """The NEF files that belong to the given JPGs (same file stem)."""
-    wanted = {Path(p).stem.lower() for p in jpg_paths}
-    return [p for p in list_files_with_ext(Path(nef_dir or NEF_DIR), RAW_EXTENSIONS) if p.stem.lower() in wanted]
+def raw_companions(nef_paths, work_dir=None):
+    """Files that go with the given NEFs when they are deleted: Aperture's edits and the camera's JPG of the same shot."""
+    wanted = {Path(p).stem.lower() for p in nef_paths}
+    sidecars = [rawfile.sidecar_path(p) for p in nef_paths]
+    jpgs = [p for p in list_files_with_ext(Path(work_dir or WORK_DIR), JPEG_EXTENSIONS) if p.stem.lower() in wanted]
+    return [p for p in sidecars if p.exists()] + jpgs
 
 
 def remove_files(paths, permanent=False):

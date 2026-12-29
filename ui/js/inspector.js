@@ -6,6 +6,12 @@ function renderInspector() {
   if (!isLibView()) { box.replaceChildren(); S.ui.inspKey = null; return; }
   const key = `${S.view}|${isWorkView() ? S.mode : 'details'}`;
   const scroll = S.ui.inspKey === key ? box.scrollTop : 0;
+  if (S.view === 'develop') {
+    renderDevPanel(box);
+    if (S.ui.inspKey !== key) box.scrollTop = 0;
+    S.ui.inspKey = key;
+    return;
+  }
   let content;
   if (isWorkView()) content = S.mode === 'frame' ? frameInspector() : S.mode === 'stitch' ? stitchInspector() : infoInspector();
   else content = detailsInspector();
@@ -323,12 +329,12 @@ async function saveInfo() {
 }
 
 // ---------------------------------------------------------------------------
-// Details (Captures and Exports): read-only info and file actions
+// Details (Exports): read-only info and file actions
 // ---------------------------------------------------------------------------
 function detailsInspector() {
   const view = S.view, sel = selectedItems(), cur = currentItem();
   if (!cur) {
-    return h('div', { class: 'insp-empty' }, icon(view === 'captures' ? 'camera' : 'share'),
+    return h('div', { class: 'insp-empty' }, icon('share'),
       h('div', { class: 't1' }, t('select_photos_title')), h('div', null, t('details_empty')));
   }
   const out = [h('div', { class: 'insp-head' }, h('div', { class: 'ih-title' }, cur.name), h('div', { class: 'ih-aside' }, formatBytes(cur.size)))];
@@ -345,7 +351,6 @@ function detailsInspector() {
       [t('info_category'), d.Category],
       [t('info_location'), d.Latitude && d.Longitude ? `${d.Latitude}, ${d.Longitude}` : ''],
     ];
-    if (view === 'captures') rows.push(['RAW', cur.has_raw ? t('raw_yes') : t('raw_no')]);
     kv.replaceChildren(...rows.flatMap(([k, v]) => [h('span', { class: 'k' }, k), h('span', { class: 'v', title: v || '' }, v || '\u2014')]));
     const lat = parseFloat(d.Latitude), lon = parseFloat(d.Longitude);
     if (Number.isFinite(lat) && Number.isFinite(lon)) updateMiniMap([lat, lon]);
@@ -361,9 +366,7 @@ function detailsInspector() {
     navRow(t('open_default'), null, () => call('open_file', cur.path), { iconName: 'external' }),
     navRow(t('show_in_folder'), null, () => call('reveal', cur.path), { iconName: 'folder' }),
     h('div', { class: 'row tappable danger-row', onClick: () => deleteItems(view, sel.map(i => i.path)) }, icon('trash'),
-      h('span', { class: 'label' }, tn('move_n_to_bin', sel.length),
-        view === 'captures' ? h('span', { class: 'sub' }, t('raw_goes_too')) : null))),
-  { foot: view === 'captures' ? t('cull_hint') : null }));
+      h('span', { class: 'label' }, tn('move_n_to_bin', sel.length))))));
   return out;
 }
 

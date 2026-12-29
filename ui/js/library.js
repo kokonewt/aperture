@@ -2,7 +2,7 @@
 /* Rail (navigation), library panel (photo list), selection and file operations. */
 
 // ---------------------------------------------------------------------------
-// Rail - ordered like the workflow: card -> captures -> (Lightroom) -> edited -> exports
+// Rail - ordered like the workflow: card -> develop -> edited -> exports
 // ---------------------------------------------------------------------------
 function renderRail() {
   const c = S.counts;
@@ -14,11 +14,11 @@ function renderRail() {
     return el;
   };
   let importExtra = null;
-  if (S.sd && S.sd.connected) importExtra = S.sd.jpgs ? h('span', { class: 'rail-badge' }, S.sd.jpgs) : h('span', { class: 'rail-dot' });
+  if (S.sd && S.sd.connected) importExtra = S.sd.photos ? h('span', { class: 'rail-badge' }, S.sd.photos) : h('span', { class: 'rail-dot' });
   const pill = h('div', { class: 'rail-pill' });
   const items = h('div', { class: 'rail-items' }, pill,
     item('import', 'sd', t('nav_import'), importExtra),
-    item('captures', 'camera', t('nav_captures')),
+    item('develop', 'sliders', t('nav_develop')),
     h('div', { class: 'rail-sep' }),
     item('edited', 'grid', t('nav_edited')),
     item('exports', 'share', t('nav_exports')),
@@ -77,6 +77,11 @@ function renderPanel() {
       { value: 'todo', label: t('filter_todo'), title: t('filter_todo_tip', { ratio: S.settings.ratio }) },
       { value: 'done', label: t('filter_done') },
     ], S.filter, v => { S.filter = v; renderPanelBody(); renderPanelFoot(); if (!S.sel[view].size) renderCanvas(); }, 'small') : null,
+    view === 'develop' && items.length ? segmented([
+      { value: 'all', label: t('filter_all') },
+      { value: 'todo', label: t('filter_todo'), title: t('dev_todo_tip') },
+      { value: 'done', label: t('filter_done'), title: t('dev_done_tip') },
+    ], S.developFilter, v => { S.developFilter = v; renderPanelBody(); renderPanelFoot(); if (!S.sel[view].size) renderCanvas(); }, 'small') : null,
     view === 'exports' && items.length ? segmented([
       { value: 'all', label: t('filter_all') },
       { value: 'left', label: t('filter_left'), title: t('filter_left_tip') },
@@ -104,8 +109,7 @@ function renderPanel() {
 
 function panelSubtitle(view, items) {
   let text = null;
-  if (view === 'captures' && items.length) text = t('n_with_raw', { n: items.filter(i => i.has_raw).length });
-  else if (view === 'dropped') text = tn('dropped_subtitle', items.length);
+  if (view === 'dropped') text = tn('dropped_subtitle', items.length);
   else if (view === 'edited' && items.length) {
     const todo = items.filter(i => !(i.exported || []).includes(S.settings.ratio)).length;
     text = todo ? tn('n_todo', todo, { ratio: S.settings.ratio }) : t('all_done_short', { ratio: S.settings.ratio });
@@ -243,6 +247,10 @@ function renderPanelEmpty(view) {
   if (view === 'exports' && (S.lists.exports || []).length) {
     return h('div', { class: 'panel-empty' }, icon('checkCircle'), h('div', { class: 't1' }, t('lineup_all_in')), h('div', { class: 't2' }, t('lineup_all_in_body')));
   }
+  if (view === 'develop' && S.developFilter !== 'all' && (S.lists.develop || []).length) {
+    const todo = S.developFilter === 'todo';
+    return h('div', { class: 'panel-empty' }, icon('checkCircle'), h('div', { class: 't1' }, t(todo ? 'empty_todo_title' : 'dev_none_done')), h('div', { class: 't2' }, t(todo ? 'dev_all_done' : 'dev_none_done_body')));
+  }
   const filtered = view === 'edited' && S.filter !== 'all' && (S.lists.edited || []).length;
   if (filtered) {
     return h('div', { class: 'panel-empty' }, icon('checkCircle'),
@@ -252,11 +260,11 @@ function renderPanelEmpty(view) {
   const cfg = {
     edited: ['image', t('empty_edited_title'), t('empty_edited_short')],
     exports: ['share', t('empty_exports_title'), t('empty_exports_body')],
-    captures: ['camera', t('empty_captures_title'), t('empty_captures_body')],
+    develop: ['sliders', t('empty_develop_title'), t('empty_develop_body')],
     dropped: ['tray', t('empty_dropped_title'), t('empty_dropped_body')],
   }[view];
   return h('div', { class: 'panel-empty' }, icon(cfg[0]), h('div', { class: 't1' }, cfg[1]), h('div', { class: 't2' }, cfg[2]),
-    view === 'captures' ? h('button', { class: 'btn tint', onClick: () => setView('import') }, icon('sd'), t('go_import')) : null,
+    view === 'develop' ? h('button', { class: 'btn tint', onClick: () => setView('import') }, icon('sd'), t('go_import')) : null,
     view === 'edited' ? h('button', { class: 'btn', onClick: () => call('open_folder', 'edited') }, icon('folder'), t('open_folder')) : null);
 }
 
@@ -295,12 +303,13 @@ function updateTile(tile, item, view, curPath = (currentItem(view) || {}).path) 
     }
   }
   // Badges don't depend on the selection: rebuild them only when what they show changes.
-  const sig = `${(item.exported || []).join(',')}|${S.settings.ratio}|${view === 'captures' ? item.has_raw : ''}|${S.settings.app_language}`;
+  const sig = `${(item.exported || []).join(',')}|${S.settings.ratio}|${item.edited}|${item.done}|${S.settings.app_language}`;
   if (tile._badgeSig === sig) return;
   tile._badgeSig = sig;
   const badges = [];
   for (const r of item.exported || []) badges.push(h('span', { class: 'badge' + (r === S.settings.ratio ? ' done' : '') }, r));
-  if (view === 'captures') badges.push(h('span', { class: 'badge' + (item.has_raw ? '' : ' warn') }, item.has_raw ? 'RAW' : t('jpg_only')));
+  if (item.edited) badges.push(h('span', { class: 'badge', title: t('dev_badge_edited') }, icon('sliders')));
+  if (item.done) badges.push(h('span', { class: 'badge done', title: t('dev_badge_done') }, icon('check')));
   tile.children[1].replaceChildren(...badges);
 }
 
@@ -347,7 +356,7 @@ function selectWithModifiers(path, e = {}) {
 
 function onGridDblClick(e) {
   const tile = tileFromEvent(e);
-  if (tile && !e.target.closest('.pick')) openViewer(S.view, tile.dataset.path);
+  if (tile && S.view !== 'develop' && !e.target.closest('.pick')) openViewer(S.view, tile.dataset.path);
 }
 
 function onGridContext(e) {
@@ -358,7 +367,11 @@ function onGridContext(e) {
   if (!S.sel[view].has(path)) selectWithModifiers(path);
   const paths = [...S.sel[view]];
   const items = [
-    { label: t('quick_look'), icon: 'eye', action: () => openViewer(view, path) },
+    ...(view === 'develop' ? [
+      { label: t('dev_copy'), icon: 'copy', disabled: !D.info, action: copyEdits },
+      { label: tn('dev_paste_n', paths.length), icon: 'paste', disabled: !D.info || !D.clip, action: () => { pasteEdits(); } },
+      'sep',
+    ] : [{ label: t('quick_look'), icon: 'eye', action: () => openViewer(view, path) }]),
     { label: t('open_default'), icon: 'external', action: () => call('open_file', path) },
     { label: t('show_in_folder'), icon: 'folder', action: () => call('reveal', path) },
     'sep',
@@ -456,7 +469,7 @@ async function refreshSd(announce) {
   const before = S.sd;
   S.sd = await call('sd_status');
   if (announce && S.sd && S.sd.connected && !(before && before.connected)) {
-    const n = S.sd.jpgs || 0;
+    const n = S.sd.photos || 0;
     toast(n ? tn('sd_connected_new', n) : t('sd_connected'), {
       kind: 'info', iconName: 'sd',
       action: n ? { label: t('nav_import'), fn: () => setView('import') } : null,
@@ -465,12 +478,9 @@ async function refreshSd(announce) {
   }
 }
 
-async function refreshRaws() { S.raws = await call('raw_cleanup_status'); }
-
 async function reload(views) {
   const set = new Set(views);
   if (set.has('exports')) { set.add('edited'); set.add('dropped'); }
-  if (set.has('raws')) { set.delete('raws'); set.add('captures'); await refreshRaws(); }
   const selBefore = [...(S.sel[S.view] || [])].join('|');
   await Promise.all([...set].filter(v => LIB_VIEWS.includes(v)).map(loadList));
   await loadCounts();
@@ -488,7 +498,7 @@ async function deleteItems(view, paths) {
   const n = paths.length;
   const ok = await confirmDialog({
     title: tn('delete_title', n),
-    message: view === 'captures' ? t('delete_captures_msg') : t('delete_msg'),
+    message: t(view === 'develop' ? 'delete_develop_msg' : 'delete_msg'),
     confirm: t('move_to_bin'), destructive: true,
   });
   if (!ok) return false;
@@ -507,7 +517,7 @@ async function deleteItems(view, paths) {
   const next = items.slice(lastIdx + 1).find(i => !paths.includes(i.path)) || [...items].reverse().find(i => !paths.includes(i.path));
   for (const p of paths) S.sel[view].delete(p);
   if (next && view === S.view && !S.sel[view].size) { S.sel[view].add(next.path); S.focus[view] = next.path; S.anchor[view] = next.path; }
-  await reload([view, view === 'captures' ? 'raws' : view]);
+  await reload([view]);
   if (view === S.view) { syncStitchOrder(); renderCanvas(); renderInspector(); renderToolbar(); }
   return true;
 }

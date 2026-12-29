@@ -25,9 +25,10 @@ import webview
 from webview.dom import DOMEventHandler
 
 import core
+import raw as rawfile
 
 APP_NAME = "Aperture"
-APP_VERSION = "5.0"
+APP_VERSION = "6.2"
 
 UI_DIR = Path(core.resource_path("ui"))
 LOCALES_DIR = Path(core.resource_path("locales"))
@@ -41,6 +42,7 @@ EXPORT_WORKERS = 4      # parallel full-size renders (~250 MB each at 20 MP)
 THUMB_CACHE_MAX = 8000  # files kept in the on-disk thumbnail cache (pruned to 3/4 at startup)
 FOLDER_POLL_S = 1.5
 SD_POLL_S = 2.5
+MAX_UPLOAD = 400 << 20   # bytes, largest picture the page may send back (a full-size export is ~62 MB)
 
 
 def font_display_name(font_file):
@@ -95,8 +97,14 @@ class MediaServer:
                 pass
 
             def do_GET(self):
+                self._answer(server.handle)
+
+            def do_POST(self):
+                self._answer(server.receive)
+
+            def _answer(self, handle):
                 try:
-                    server.handle(self)
+                    handle(self)
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     pass
                 except Exception as e:
@@ -116,8 +124,9 @@ class MediaServer:
         return f"http://127.0.0.1:{self.port}"
 
     # URLs handed to the page
-    def thumb_url(self, path, mtime, size, px=360):
-        return f"/thumb?t={self.token}&s={px}&v={int(mtime)}-{size}&p={quote(str(path))}"
+    def thumb_url(self, path, mtime, size, px=360, edited_at=0):
+        version = f"{int(mtime)}-{size}" + (f"-{int(edited_at * 1000)}" if edited_at else "")
+        return f"/thumb?t={self.token}&s={px}&v={version}&p={quote(str(path))}"
 
     def view_url(self, path, mtime, size):
         # The page appends &s=<px> to ask for the size it will actually show.
@@ -129,7 +138,26 @@ class MediaServer:
     def thumb_cache_dir():
         return Path(core.SETTINGS_DIR) / "thumbs"
 
+    # Edited RAWs show their edits in the list: the page draws a small copy after each change.
+    @staticmethod
+    def developed_thumb(path):
+        digest = hashlib.sha1(os.path.normcase(str(path)).encode("utf-8")).hexdigest()
+        return Path(core.SETTINGS_DIR) / "developed" / f"{digest}.jpg"
+
+    def raw_thumb_url(self, path, mtime, size, edited_at):
+        """Thumbnail of a NEF: with its edits when a drawing of them exists, else as the camera saw it."""
+        try:
+            drawn = self.developed_thumb(path).stat().st_mtime if edited_at else 0
+        except OSError:
+            drawn = 0
+        return self.thumb_url(path, mtime, size, edited_at=drawn)
+
     def _thumb_bytes(self, path, version, px):
+        if version.count("-") == 2:              # mtime-size-drawn: see raw_thumb_url
+            try:
+                return self.developed_thumb(path).read_bytes()
+            except OSError:
+                pass
         digest = hashlib.sha1(f"{os.path.normcase(str(path))}|{version}|{px}".encode("utf-8")).hexdigest()
         cached = self.thumb_cache_dir() / digest[:2] / f"{digest}.jpg"
         try:
@@ -175,6 +203,7 @@ class MediaServer:
     @staticmethod
     def _send(handler, body, content_type, cache=False):
         handler.send_response(200)
+        handler.send_header("X-Content-Type-Options", "nosniff")
         handler.send_header("Content-Type", content_type)
         handler.send_header("Content-Length", str(len(body)))
         handler.send_header("Cache-Control", "max-age=31536000, immutable" if cache else "no-store")
@@ -225,9 +254,13 @@ class MediaServer:
             return self._send(handler, body, "image/jpeg")
 
         path = Path(query.get("p", [""])[0])
-        if path.suffix.lower() not in core.IMAGE_EXTENSIONS or not path.is_file():
+        if path.suffix.lower() not in core.IMAGE_EXTENSIONS + core.RAW_EXTENSIONS or not path.is_file():
             handler.send_error(404)
             return
+        if route == "/raw":                      # sensor pixels for Develop: 16-bit RGB, see raw.describe()
+            full = query.get("s", [""])[0] == "full"
+            body = rawfile.load_full(path) if full else rawfile.load_half(path)[1]
+            return self._send(handler, body, "application/octet-stream")
         version = query.get("v", [""])[0]
         if route == "/thumb":
             px = max(64, min(1024, int(query.get("s", ["360"])[0] or 360)))
@@ -248,6 +281,44 @@ class MediaServer:
                 self.views.put(key, body)
             return self._send(handler, body, "image/jpeg", cache=True)
         handler.send_error(404)
+
+    def receive(self, handler):
+        """Pictures developed by the page: /developed (an export, raw RGB) and /drawn (a list thumbnail, JPEG)."""
+        url = urlparse(handler.path)
+        query = parse_qs(url.query)
+        if query.get("t", [""])[0] != self.token:
+            handler.send_error(403)
+            return
+        length = int(handler.headers.get("Content-Length") or 0)
+        path = Path(query.get("p", [""])[0])
+        if not 0 < length <= MAX_UPLOAD or not core.is_raw(path) or not path.is_file():
+            handler.send_error(400)
+            return
+        body = handler.rfile.read(length)
+        if len(body) != length:
+            return
+        result = {}
+        try:
+            if url.path == "/developed":
+                if core.APP_ROOT_DIR is None:
+                    raise rawfile.RawError("the photo folder is not available")
+                width, height = int(query["w"][0]), int(query["h"][0])
+                result["path"] = str(rawfile.save_export(path, body, width, height, core.get_edited_dir()))
+            elif url.path == "/drawn" and body[:2] == b"\xff\xd8":
+                target = self.developed_thumb(path)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                partial = target.with_name(f"{target.name}.{threading.get_ident()}.part")
+                partial.write_bytes(body)
+                os.replace(partial, target)
+                stat = path.stat()
+                result["thumb"] = self.raw_thumb_url(path, stat.st_mtime, stat.st_size, 1)
+            else:
+                handler.send_error(404)
+                return
+        except (rawfile.RawError, OSError, KeyError, ValueError) as e:
+            traceback.print_exc()
+            result = {"error": str(e)}
+        self._send(handler, json.dumps(result).encode("utf-8"), "application/json; charset=utf-8")
 
 
 # ----------------------------------------------------------------------
@@ -345,11 +416,10 @@ class Api:
             "root_ok": ok,
             "edited": str(edited) if ok else "",
             "exports": str(core.OUTPUT_DIR) if ok else "",
-            "captures": str(core.WORK_DIR) if ok else "",
-            "raws": str(core.NEF_DIR) if ok else "",
+            "develop": str(core.NEF_DIR) if ok else "",
         }
 
-    def _items(self, entries, exported=None, raws=None):
+    def _items(self, entries, exported=None):
         items = []
         for e in entries:
             item = {
@@ -359,8 +429,9 @@ class Api:
             }
             if exported is not None:
                 item["exported"] = exported.get(e["stem"], [])
-            if raws is not None:
-                item["has_raw"] = e["stem"].lower() in raws
+            if "edited_at" in e:                 # a RAW file
+                item.update(edited=bool(e["edited_at"]), done=e["done"],
+                            thumb=self._server.raw_thumb_url(e["path"], e["mtime"], e["size"], e["edited_at"]))
             items.append(item)
         return items
 
@@ -479,7 +550,7 @@ class Api:
 
     # --- library ----------------------------------------------------------
     def list_view(self, view):
-        """Photos for a sidebar section: edited | exports | captures | dropped."""
+        """Photos for a sidebar section: develop | edited | exports | dropped."""
         if view == "dropped":
             entries = []
             for p in self._dropped:
@@ -504,10 +575,9 @@ class Api:
             folder = core.OUTPUT_DIR
             entries = core.list_photos(folder, newest_first_by="mtime")
             return {"items": self._items(entries), "folder": str(folder), "exists": folder.is_dir()}
-        if view == "captures":
-            folder = core.WORK_DIR
-            entries = core.list_photos(folder, extensions=core.JPEG_EXTENSIONS)
-            return {"items": self._items(entries, raws=core.raw_stems()), "folder": str(folder), "exists": folder.is_dir()}
+        if view == "develop":
+            folder = core.NEF_DIR
+            return {"items": self._items(core.list_raws()), "folder": str(folder), "exists": folder.is_dir()}
         return {"items": [], "folder": "", "exists": False}
 
     def set_lineup(self, names):
@@ -523,11 +593,11 @@ class Api:
 
     def counts(self):
         if core.APP_ROOT_DIR is None:
-            return {"edited": 0, "exports": 0, "captures": 0, "dropped": len(self._dropped)}
+            return {"edited": 0, "exports": 0, "develop": 0, "dropped": len(self._dropped)}
         return {
             "edited": len(core.list_files_with_ext(core.get_edited_dir(), core.IMAGE_EXTENSIONS)),
             "exports": len(core.list_files_with_ext(core.OUTPUT_DIR, core.IMAGE_EXTENSIONS)),
-            "captures": len(core.list_files_with_ext(core.WORK_DIR, core.JPEG_EXTENSIONS)),
+            "develop": len(core.list_files_with_ext(core.NEF_DIR, core.RAW_EXTENSIONS)),
             "dropped": len(self._dropped),
         }
 
@@ -575,14 +645,70 @@ class Api:
         return True
 
     def delete_photos(self, view, paths, permanent=False):
-        """Recycle photos; in Captures the matching NEFs go too."""
+        """Recycle photos; a RAW file takes its edits and the camera's JPG of the same shot along."""
         targets = [Path(p) for p in paths]
-        if view == "captures":
-            targets += core.raws_for(targets)
+        if view == "develop":
+            targets += core.raw_companions(targets)
         if view == "dropped":
             return {"ok": False, "removed": 0, "failures": ["Dropped files are not deleted from here"]}
         ok, removed, failures = core.remove_files(targets, permanent=bool(permanent))
+        if view == "develop":                    # count photos, not the files that went along
+            gone = [p for p in paths if not Path(p).exists()]
+            removed = len(gone)
+            for p in gone:
+                self._server.developed_thumb(p).unlink(missing_ok=True)
         return {"ok": ok, "removed": removed, "failures": failures}
+
+    # --- develop (RAW) ----------------------------------------------------
+    def open_raw(self, path):
+        """What the page needs to develop a photo; the pixels follow from /raw."""
+        try:
+            return rawfile.describe(path)
+        except (rawfile.RawError, OSError) as e:
+            return {"error": str(e)}
+
+    def prefetch_raws(self, paths):
+        """Decode the photos the user is likely to open next."""
+        with self._prefetch_cv:
+            self._prefetch_queue = [p for p in (paths or [])[:3] if isinstance(p, str)]
+            self._prefetch_cv.notify()
+
+    def save_edits(self, path, edits):
+        try:
+            if not Path(path).is_file():         # deleted meanwhile: don't leave edits behind for nothing
+                return {"edits": {}}
+            kept = rawfile.save_edits(path, edits)
+            if not kept:
+                self._server.developed_thumb(path).unlink(missing_ok=True)
+            return {"edits": kept}
+        except OSError as e:
+            return {"error": str(e)}
+
+    def paste_edits(self, paths, edits):
+        """Give several photos the same edits (each keeps its own crop)."""
+        failures = []
+        for path in paths or []:
+            try:
+                rawfile.paste_edits(path, edits)
+            except (rawfile.RawError, OSError) as e:
+                failures.append(f"{Path(path).name}: {e}")
+        return {"failures": failures}
+
+    def begin_develop_export(self):
+        """Exports are drawn by the page; claiming the task slot keeps imports out and the window open meanwhile."""
+        if core.APP_ROOT_DIR is None:
+            return {"error": "no_root"}
+        with self._task_lock:
+            if self._task is not None:
+                return {"busy": True}
+            self._task = "develop"
+        return {"started": True}
+
+    def end_develop_export(self):
+        with self._task_lock:
+            if self._task == "develop":
+                self._task = None
+        return True
 
     # --- rendering --------------------------------------------------------
     def _render_settings(self, title, overrides=None):
@@ -628,7 +754,9 @@ class Api:
             if self._preview_lock.locked():      # a live preview is rendering: let it have the CPU
                 threading.Event().wait(0.05)
             try:
-                if Path(path).is_file():
+                if core.is_raw(path):
+                    rawfile.load_half(path)
+                elif Path(path).is_file():
                     core.load_preview_source(path, PREVIEW_MAX)
             except Exception as e:
                 core.debug(f"prefetch failed for {path}: {e}")
@@ -776,7 +904,7 @@ class Api:
         if card is not None and core.APP_ROOT_DIR is not None:
             try:
                 plan = core.plan_transfer(card)
-                status.update(jpgs=len(plan["jpgs"]), raws=len(plan["nefs"]), bytes=plan["total_bytes"],
+                status.update(photos=len(plan["nefs"]), jpg_only=plan["jpg_only"], bytes=plan["total_bytes"],
                               first=plan["first"], last=plan["last"], newest_local=plan["newest_local"])
             except OSError as e:
                 status["error"] = str(e)
@@ -789,7 +917,7 @@ class Api:
         if card is None:
             return {"error": "no_card"}
         plan = core.plan_transfer(card)
-        if not plan["jpgs"]:
+        if not plan["nefs"]:
             return {"error": "nothing_new"}
 
         def work(report):
@@ -799,8 +927,8 @@ class Api:
                 # Called as each file starts, so the one before it has just been copied.
                 nonlocal previous
                 extra = {}
-                if previous and Path(previous).suffix.lower() in core.JPEG_EXTENSIONS:
-                    copy = core.WORK_DIR / previous
+                if previous:
+                    copy = core.NEF_DIR / previous
                     try:
                         stat = copy.stat()
                         extra["photo"] = self._server.thumb_url(copy, stat.st_mtime, stat.st_size)
@@ -813,17 +941,6 @@ class Api:
             return result
 
         return self._run_task("import", work)
-
-    def raw_cleanup_status(self):
-        if core.APP_ROOT_DIR is None:
-            return {"orphans": 0, "kept": 0, "names": []}
-        orphans, kept = core.find_orphan_raws()
-        return {"orphans": len(orphans), "kept": kept, "names": [p.name for p in orphans[:50]]}
-
-    def clean_raws(self, permanent=False):
-        orphans, kept = core.find_orphan_raws()
-        ok, removed, failures = core.remove_files(orphans, permanent=bool(permanent))
-        return {"ok": ok, "removed": removed, "kept": kept, "failures": failures}
 
     # --- window events (called from Python, not the page) -------------------
     def _on_drop(self, event):
@@ -873,8 +990,7 @@ def watch_folders(api, stop):
         folders = {
             "edited": (core.get_edited_dir(), core.IMAGE_EXTENSIONS),
             "exports": (core.OUTPUT_DIR, core.IMAGE_EXTENSIONS),
-            "captures": (core.WORK_DIR, core.JPEG_EXTENSIONS),
-            "raws": (core.NEF_DIR, core.RAW_EXTENSIONS),
+            "develop": (core.NEF_DIR, core.RAW_EXTENSIONS),
         }
         changed = []
         for name, (folder, exts) in folders.items():

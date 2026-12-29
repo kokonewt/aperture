@@ -14,6 +14,7 @@ function renderWelcome() {
     h('p', null, missing ? t('welcome_missing_body', { path: S.settings.root_dir }) : t('welcome_body')),
     missing ? null : h('div', { class: 'features' },
       feature('sd', t('feat_import'), t('feat_import_d')),
+      feature('sliders', t('feat_develop'), t('feat_develop_d')),
       feature('frame', t('feat_frame'), t('feat_frame_d')),
       feature('info', t('feat_info'), t('feat_info_d'))),
     h('div', { style: { display: 'flex', gap: '8px' } },
@@ -60,42 +61,29 @@ function renderImport() {
   } else if (sd.connected && sd.error) {
     hero.append(h('div', { class: 'hero-sub', style: { color: 'var(--bad)' } }, sd.error));
   } else if (sd.connected) {
-    const n = sd.jpgs || 0;
+    const n = sd.photos || 0;
     if (n) {
       hero.append(h('div', { class: 'flow' },
         h('div', { class: 'flow-end' }, h('div', { class: 'n' }, n), h('div', { class: 'l' }, t('stat_new_photos')),
           h('div', { class: 'x' }, `${sd.first} \u2013 ${sd.last}`)),
         icon('arrowRight', 'flow-arrow'),
-        h('div', { class: 'flow-end' }, h('div', { class: 'n' }, formatBytes(sd.bytes || 0)), h('div', { class: 'l' }, tn('n_raw_files', sd.raws || 0)),
-          h('div', { class: 'x' }, sd.newest_local ? t('after_local', { name: sd.newest_local }) : t('to_captures')))));
+        h('div', { class: 'flow-end' }, h('div', { class: 'n' }, formatBytes(sd.bytes || 0)), h('div', { class: 'l' }, tn('n_raw_files', n)),
+          h('div', { class: 'x' }, sd.newest_local ? t('after_local', { name: sd.newest_local }) : t('to_develop')))));
       hero.append(h('button', { class: 'btn primary lg block', id: 'import-btn', disabled: !!S.task, onClick: startImport }, icon('download'), tn('import_n', n)));
     } else {
       hero.append(h('div', { class: 'success-line' }, icon('checkCircle'), t('all_imported', { name: sd.newest_local || '' })));
     }
-  }
-
-  const raws = S.raws || { orphans: 0, kept: 0, names: [] };
-  let rawCard;
-  if (raws.orphans) {
-    rawCard = h('div', { class: 'card' },
-      h('div', { class: 'row' }, h('div', { class: 'row-icon', style: { background: 'var(--warn)' } }, icon('alert')),
-        h('span', { class: 'label' }, tn('orphans_title', raws.orphans), h('span', { class: 'sub' }, raws.names.slice(0, 4).join(', ') + (raws.orphans > 4 ? ', \u2026' : '')))),
-      h('div', { class: 'row tappable danger-row', onClick: cleanRaws }, icon('trash'), h('span', { class: 'label' }, tn('move_raws_to_bin', raws.orphans))));
-  } else {
-    rawCard = h('div', { class: 'card' }, h('div', { class: 'row' }, h('div', { class: 'row-icon', style: { background: 'var(--ok)' } }, icon('check')),
-      h('span', { class: 'label' }, t('raws_clean'), h('span', { class: 'sub' }, tn('raws_kept', raws.kept)))));
+    if (sd.jpg_only) hero.append(h('div', { class: 'notice' }, icon('info'), h('span', null, tn('jpg_only_note', sd.jpg_only))));
   }
 
   return h('div', { class: 'page' },
     h('h1', { class: 'page-title' }, t('nav_import')),
     h('div', { class: 'page-sub' }, t('import_subtitle')),
     hero,
-    section(t('captures_group'), h('div', { class: 'card' },
-      navRow(t('nav_captures'), tn('n_photos', S.counts.captures || 0), () => setView('captures'), { iconName: 'camera' }),
-      navRow(t('open_captures_folder'), null, () => call('open_folder', 'captures'), { iconName: 'folder' }),
-      navRow(t('open_raw_folder'), null, () => call('open_folder', 'raws'), { iconName: 'folder' })),
-    { foot: t('captures_footer') }),
-    section(t('raw_cleanup'), rawCard, { foot: t('raw_cleanup_footer') }));
+    section(t('on_this_pc'), h('div', { class: 'card' },
+      navRow(t('nav_develop'), tn('n_photos', S.counts.develop || 0), () => setView('develop'), { iconName: 'sliders' }),
+      navRow(t('open_raw_folder'), null, () => call('open_folder', 'develop'), { iconName: 'folder' })),
+    { foot: t('import_footer') }));
 }
 
 async function startImport() {
@@ -105,22 +93,6 @@ async function startImport() {
   if (res.error) { toast(t('error_' + res.error), { kind: 'error' }); await refreshSd(false); renderCanvas(); return; }
   if (res.busy) { toast(t('busy'), { kind: 'info' }); return; }
   S.task = { kind: 'import', done: 0, total: 0, fraction: 0, name: '' };
-  renderCanvas();
-}
-
-async function cleanRaws() {
-  const n = (S.raws || {}).orphans || 0;
-  if (!n) return;
-  const ok = await confirmDialog({ title: tn('orphans_title', n), message: t('clean_raws_msg'), confirm: t('move_to_bin'), destructive: true });
-  if (!ok) return;
-  let res = await call('clean_raws', false);
-  if (res && !res.ok && !(res.failures || []).length) {
-    if (!await confirmDialog({ title: t('bin_failed_title'), message: t('bin_failed_msg'), confirm: t('delete_permanently'), destructive: true })) return;
-    res = await call('clean_raws', true);
-  }
-  if (!res) return;
-  toast(tn('moved_n_to_bin', res.removed), { iconName: 'trash' });
-  await refreshRaws();
   renderCanvas();
 }
 
@@ -150,6 +122,7 @@ function renderSettings() {
     ['Space', t('sc_quicklook')], [t('hold') + ' C', t('sc_compare')], ['Delete', t('sc_delete')],
     ['Ctrl+B', t('sc_panel')], ['Ctrl+= / \u2212', t('sc_zoom')], ['F5', t('sc_refresh')],
     ['P', t('sc_pick')], ['Alt+\u2190 \u2192', t('sc_reorder')], ['Ctrl+Z', t('sc_undo')], ['Ctrl+,', t('sc_settings')],
+    ['Space', t('sc_dev_zoom')], ['R', t('sc_dev_crop')], ['W', t('sc_dev_pick')], [t('hold') + ' C', t('sc_dev_before')], ['Ctrl+C \u00b7 Ctrl+V', t('sc_dev_copy')],
   ];
   return h('div', { class: 'page' },
     h('h1', { class: 'page-title' }, t('nav_settings')),

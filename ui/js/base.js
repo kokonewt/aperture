@@ -78,7 +78,7 @@ async function loadLocale(lang) {
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
-const LIB_VIEWS = ['edited', 'captures', 'exports', 'dropped'];   // views with the library panel
+const LIB_VIEWS = ['develop', 'edited', 'exports', 'dropped'];    // views with the library panel
 const WORK_VIEWS = ['edited', 'dropped'];                          // views with Frame / Stitch / Info
 const MODES = ['frame', 'stitch', 'info'];
 const ACCENTS = { sun: '#ffc93c', coral: '#f2654f', mint: '#34d3a0', sky: '#3f86ff', violet: '#8b6dff', graphite: '#8e8e93' };
@@ -99,10 +99,10 @@ const DETAIL_LABELS = {
 const isJpeg = path => /\.jpe?g$/i.test(path);
 
 const S = {
-  settings: {}, paths: {}, fonts: [], ratios: [], formats: [], detailKeys: [], version: '',
-  view: 'edited', mode: 'frame', filter: 'all', exportFilter: 'all', lineup: [],
+  settings: {}, paths: {}, token: '', fonts: [], ratios: [], formats: [], detailKeys: [], version: '',
+  view: 'edited', mode: 'frame', filter: 'all', developFilter: 'all', exportFilter: 'all', lineup: [],
   lists: {}, meta: {}, counts: {}, sel: {}, anchor: {}, focus: {},
-  title: '', stitchOrder: [], task: null, sd: null, raws: null, info: null, details: null,
+  title: '', stitchOrder: [], task: null, sd: null, info: null, details: null,
   overlays: [], ui: {}, fresh: new Set(),
 };
 for (const v of LIB_VIEWS) { S.lists[v] = []; S.sel[v] = new Set(); S.anchor[v] = null; S.focus[v] = null; }
@@ -113,6 +113,7 @@ const isWorkView = (v = S.view) => WORK_VIEWS.includes(v) && S.paths.root_ok;
 function visibleItems(view = S.view) {
   const items = S.lists[view] || [];
   if (view === 'exports' && S.exportFilter === 'left') return items.filter(i => !lineupNumber(i.name));
+  if (view === 'develop' && S.developFilter !== 'all') return items.filter(i => (S.developFilter === 'done') === !!i.done);
   if (view !== 'edited' || S.filter === 'all') return items;
   const ratio = S.settings.ratio;
   return items.filter(i => (S.filter === 'done') === (i.exported || []).includes(ratio));

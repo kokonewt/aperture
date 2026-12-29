@@ -59,6 +59,7 @@ function toolbarActions() {
     ];
   }
   if (isWorkView()) return exportButton();
+  if (S.view === 'develop') return developActions();
   const count = S.view === 'exports' ? lineupItems().length : 0;
   const save = count ? h('button', { id: 'save-lineup', class: 'btn primary', disabled: !!S.ui.savingLineup, title: `${t('lineup_save_tip')} (Ctrl+Enter)`, onClick: saveLineup },
     h('span', { class: 'lbl' }, icon('download'), t('lineup_save'))) : null;
@@ -77,20 +78,22 @@ function exportButton() {
   const kind = S.mode === 'stitch' ? 'stitch' : 'frame';
   const n = kind === 'stitch' ? S.stitchOrder.length : S.sel[S.view].size;
   const ok = kind === 'stitch' ? n >= 2 : n >= 1;
-  const working = S.task && S.task.kind === 'export';
-  const btn = h('button', { id: 'export-btn', class: 'btn primary' + (working ? ' working' : ''), disabled: !working && (!ok || !!S.task), onClick: runExport, title: 'Ctrl+Enter' });
-  if (working) {
-    btn.append(h('div', { class: 'progress-fill' }), h('span', { class: 'lbl' }));
-    S.ui.exportBtn = btn;
-    updateExportProgress();
-    return [btn, S.task.total > 1 ? h('button', { class: 'btn ghost icon', title: t('cancel'), onClick: () => call('cancel_task') }, icon('x')) : null];
-  }
+  if (S.task && S.task.kind === 'export') return exportProgressButton(() => call('cancel_task'));
+  const btn = h('button', { id: 'export-btn', class: 'btn primary', disabled: !ok || !!S.task, onClick: runExport, title: 'Ctrl+Enter' });
   S.ui.exportBtn = null;
   let label;
   if (kind === 'stitch') label = ok ? tn('stitch_n', n) : t('stitch_pick_two');
   else label = ok ? tn('export_n', n) : t('export');
   btn.append(h('span', { class: 'lbl' }, icon(kind === 'stitch' ? 'stitch' : 'share'), label));
   return [btn];
+}
+
+/** The export button while it works: a progress bar, and a way to stop when there is more than one photo. */
+function exportProgressButton(cancel) {
+  const btn = h('button', { id: 'export-btn', class: 'btn primary working' }, h('div', { class: 'progress-fill' }), h('span', { class: 'lbl' }));
+  S.ui.exportBtn = btn;
+  updateExportProgress();
+  return [btn, S.task.total > 1 ? h('button', { class: 'btn ghost icon', title: t('cancel'), onClick: cancel }, icon('x')) : null];
 }
 
 function updateExportProgress() {
@@ -125,6 +128,7 @@ async function runExport() {
 // ---------------------------------------------------------------------------
 function renderCanvas() {
   const canvas = $('#canvas');
+  if (S.view !== 'develop' || !S.paths.root_ok || !S.sel.develop.size) leaveDevelop();
   if (!S.paths.root_ok && S.view !== 'settings') { mountPage(renderWelcome()); return; }
   if (S.view === 'import') { mountPage(renderImport()); return; }
   if (S.view === 'settings') { mountPage(renderSettings()); return; }
@@ -134,6 +138,7 @@ function renderCanvas() {
   if (!items.length) { showGuide(emptyGuide(S.view)); return; }
   if (S.view === 'exports' && (sel.length || lineupItems().length)) { renderPost(); return; }
   if (!sel.length) { showGuide(viewGuide(S.view)); return; }
+  if (S.view === 'develop') { renderDevelop(); return; }
   const st = ensureStage();
   // Frame/Stitch output is a photo on white paper: the frame itself is the paper, so ratio changes reshape it.
   st.root.classList.toggle('paper', isWorkView() && S.mode !== 'info');
@@ -451,14 +456,15 @@ const kbd = k => h('span', { class: 'kbd' }, k);
 
 function viewGuide(view) {
   const items = S.lists[view] || [];
-  if (view === 'captures') {
+  if (view === 'develop') {
+    const first = visibleItems(view)[0];
     return guideCard({
-      iconName: 'camera', title: t('guide_cull_title'), lead: t('guide_cull_lead'),
+      iconName: 'sliders', title: t('guide_dev_title'), lead: t('guide_dev_lead'),
       steps: [
-        step(1, 'active', t('guide_cull_1'), [t('guide_cull_1d'), ' ', kbd('\u2190 \u2192')],
-          [h('button', { class: 'btn primary', onClick: () => { selectPaths([items[0].path]); } }, t('guide_start_first'))]),
-        step(2, '', t('guide_cull_2'), [t('guide_cull_2d'), ' ', kbd('Delete')]),
-        step(3, '', t('guide_cull_3'), t('guide_cull_3d')),
+        step(1, 'active', t('guide_dev_1'), [t('guide_dev_1d'), ' ', kbd('\u2190 \u2192')],
+          first ? [h('button', { class: 'btn primary', onClick: () => { selectPaths([first.path]); revealPath(first.path); } }, t('guide_start_first'))] : null),
+        step(2, '', t('guide_dev_2'), [t('guide_dev_2d'), ' ', kbd('Ctrl+C'), ' ', kbd('Ctrl+V')]),
+        step(3, '', t('guide_export'), [t('guide_dev_3d'), ' ', kbd('Ctrl+Enter')]),
       ],
     });
   }
@@ -521,17 +527,18 @@ function emptyGuide(view) {
     return guideCard({
       iconName: 'image', title: t('guide_empty_title'), lead: t('guide_empty_lead'),
       steps: [
-        step(1, S.counts.captures ? 'done' : 'active', t('guide_empty_1'), t('guide_empty_1d'),
-          S.counts.captures ? null : [h('button', { class: 'btn', onClick: () => setView('import') }, icon('sd'), t('go_import'))]),
-        step(2, S.counts.captures ? 'active' : '', t('guide_empty_2'), t('guide_empty_2d', { path: S.paths.edited || 'Edited' }),
-          [h('button', { class: 'btn', onClick: () => call('open_folder', 'edited') }, icon('folder'), t('open_folder'))]),
+        step(1, S.counts.develop ? 'done' : 'active', t('guide_empty_1'), t('guide_empty_1d'),
+          S.counts.develop ? null : [h('button', { class: 'btn', onClick: () => setView('import') }, icon('sd'), t('go_import'))]),
+        step(2, S.counts.develop ? 'active' : '', t('guide_empty_2'), t('guide_empty_2d', { path: S.paths.edited || 'Edited' }),
+          [S.counts.develop ? h('button', { class: 'btn', onClick: () => setView('develop') }, icon('sliders'), t('nav_develop')) : null,
+            h('button', { class: 'btn', onClick: () => call('open_folder', 'edited') }, icon('folder'), t('open_folder'))]),
         step(3, '', t('guide_empty_3'), t('guide_empty_3d')),
       ],
     });
   }
-  if (view === 'captures') {
+  if (view === 'develop') {
     return guideCard({
-      iconName: 'camera', title: t('empty_captures_title'), lead: t('empty_captures_body'),
+      iconName: 'sliders', title: t('empty_develop_title'), lead: t('empty_develop_body'),
       actions: [h('button', { class: 'btn primary', onClick: () => setView('import') }, icon('sd'), t('go_import'))],
     });
   }
@@ -551,7 +558,7 @@ function openViewer(view, path, list = visibleItems(view)) {
   let idx = items.findIndex(i => i.path === path);
   if (idx < 0) return;
   const pushes = view === 'exports' && list !== S.lists.exports && items.length > 1 && items.every(i => lineupNumber(i.name));   // a post swipes, the library fades
-  const canDelete = view === 'captures' || view === 'exports';
+  const canDelete = view === 'exports';
   const bar = h('div', { class: 'viewer-bar' }), photo = h('div', { class: 'viewer-photo' }), chips = h('div', { class: 'viewer-info' });
   const prev = h('button', { class: 'btn icon viewer-nav prev', onClick: () => go(-1) }, icon('chevronLeft'));
   const next = h('button', { class: 'btn icon viewer-nav next', onClick: () => go(1) }, icon('chevronRight'));

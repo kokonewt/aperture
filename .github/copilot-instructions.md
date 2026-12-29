@@ -1,17 +1,18 @@
 # Aperture - AI Coding Instructions
 
 ## Project Overview
-**Aperture** is a personal Windows desktop app for a Nikon Z50 II workflow: import JPG+NEF pairs from the SD card, frame (white border) and optionally stamp shooting details onto Lightroom exports at Instagram ratios, stitch several photos into one, edit EXIF shooting info, and clean up RAW files whose JPG was culled.
+**Aperture** is a personal Windows desktop app for a Nikon Z50 II workflow: import RAW files (NEF) from the SD card, develop them (light, colour, crop, detail) without changing the original, frame (white border) and optionally stamp shooting details onto finished photos at Instagram ratios, stitch several photos into one, and edit EXIF shooting info. The camera's JPGs are not imported.
 
 The UI is an HTML/CSS/JS front end in a **pywebview** window (WebView2 on Windows). The design is flat and minimal, following Apple's design principles without copying Apple's look. Python does all file and image work.
 
-Layout, from left to right: **rail** (views) | **library panel** (photo list, resizable and collapsible) | **toolbar** over the **canvas** (the photo being worked on, always central) and the **inspector** (settings for the current mode). The primary action sits at the top right of the toolbar, and the Frame / Stitch / Info switch is centred in it.
+Layout, from left to right: **rail** (views) | **library panel** (photo list, resizable and collapsible) | **toolbar** over the **canvas** (the photo being worked on, always central) and the **inspector** (settings for the current mode). The primary action sits at the top right of the toolbar, and the Frame / Stitch / Info switch is centred in it. Develop uses the same layout, with the photo drawn by WebGL.
 
 ## Architecture
 
 | File | Role |
 |------|------|
-| [core.py](../core.py) | All non-UI logic: folders, EXIF read/write, border/stamp/stitch rendering, settings, SD transfer, RAW matching, Recycle Bin. No UI imports, safe to import from tests and scripts. |
+| [core.py](../core.py) | All non-UI logic: folders, EXIF read/write, border/stamp/stitch rendering, settings, SD transfer, the RAW list, Recycle Bin. No UI imports, safe to import from tests and scripts. |
+| [raw.py](../raw.py) | RAW files: reads the NEF header, decodes to linear 16-bit camera values (`load_half` for the preview, `load_full` for 100% and export), Nikon's lens-correction data, and the edits (`normalize_edits`, saved beside the photo). No look or colour work happens here. |
 | [formats.py](../formats.py) | Print formats (postcard, instant, film, slide, postage, gallery, album): pure Pillow drawing, called by `core.render_ratio_image`. To add one, write `measure` and `paint`, register it in `FORMATS`, and add a `fmt_<name>` icon and `format_<name>` strings. Postcard (designs in `POSTCARDS`), instant and postage (`LOCATED`) also print where the photo was taken. |
 | [places.py](../places.py) | Offline nearest-town lookup for photo coordinates, so locations never leave the computer. Reads `resources/places.tsv.gz` (GeoNames, CC BY 4.0; rebuilt with [tools/build_places.py](../tools/build_places.py)). |
 | [app.py](../app.py) | pywebview entry point: local media HTTP server, the `Api` class exposed to JS, background tasks, folder/SD watchers, window events. |
@@ -23,7 +24,9 @@ Layout, from left to right: **rail** (views) | **library panel** (photo list, re
 | [ui/js/post.js](../ui/js/post.js) | The Exports canvas: the line-up as an Instagram-style carousel with push transitions and swiping. |
 | [ui/js/library.js](../ui/js/library.js) | Rail, library panel (tiles, selection, filter, zoom, resizer), list loading and deletion. |
 | [ui/js/canvas.js](../ui/js/canvas.js) | Toolbar, the canvas stage (morphing frame, cross-fade, compare), live preview, empty-state guides, full-screen viewer. |
-| [ui/js/inspector.js](../ui/js/inspector.js) | Frame / Stitch / Info inspectors and the Captures/Exports details panel, plus the map sheet. |
+| [ui/js/gl.js](../ui/js/gl.js) | The RAW developer: a WebGL2 `Developer` that turns decoded values into the finished picture. Preview, thumbnails, histogram and export all use it, so they match. |
+| [ui/js/develop.js](../ui/js/develop.js) | The Develop view: canvas with zoom, crop and white-balance tools, sliders, curve, histogram, undo, copy/paste and export. State is in `D`. |
+| [ui/js/inspector.js](../ui/js/inspector.js) | Frame / Stitch / Info inspectors and the Exports details panel, plus the map sheet. |
 | [ui/js/pages.js](../ui/js/pages.js) | Full-width pages (Welcome, Import, Settings) and the first-run tour. |
 | [ui/js/main.js](../ui/js/main.js) | Boot, theme and layout, view/mode switching, Python event handlers, keyboard shortcuts, drag and drop. |
 | [ui/styles.css](../ui/styles.css) | Flat design system: surface tokens (`--bg`, `--panel`, `--raised*`, `--text*`), accent tokens set by `data-accent`, motion tokens (`--ease-out`, `--t1..3`). |
@@ -31,8 +34,8 @@ Layout, from left to right: **rail** (views) | **library panel** (photo list, re
 | [locales/en.json](../locales/en.json), [locales/jp.json](../locales/jp.json) | UI strings. Keys ending `_one` are English singular forms; `{name}` placeholders must match between languages. |
 
 ### Folder layout (derived from the user-chosen root)
-- `ROOT/100NZ502`: camera captures (JPG); RAW files in `ROOT/100NZ502/NEFs`
-- `ROOT/Edited`: Lightroom exports; framed output in `ROOT/Edited/Bordered`; numbered post sets in `ROOT/Edited/Posts/<date>`
+- `ROOT/100NZ502/NEFs`: RAW files, with Aperture's edits beside them as `<name>.aperture.json`. `ROOT/100NZ502` itself may hold camera JPGs from earlier versions.
+- `ROOT/Edited`: finished photos from Develop or Lightroom; framed output in `ROOT/Edited/Bordered`; numbered post sets in `ROOT/Edited/Posts/<date>`
 - The SD card is found by scanning removable drives for `DCIM/100NZ502`.
 
 Settings live in `%USERPROFILE%/AppData/Local/Aperture/settings.json` (`core.load_settings` / `core.save_settings`, normalized by `core.normalize_settings`). Imported stamp fonts (TTF/OTF) go in the `fonts` folder beside it; resolve any stamp font with `core.font_path()`.
@@ -40,7 +43,7 @@ Settings live in `%USERPROFILE%/AppData/Local/Aperture/settings.json` (`core.loa
 ## How Python and JS talk
 - JS calls Python through `window.pywebview.api.<method>()` (wrapped as `call()` in `ui/js/base.js`). Every public method of `Api` is exposed, so keep helpers and attributes private (leading underscore).
 - Python pushes events to JS with `Api._emit(name, payload)`, which calls `window.Aperture.onEvent`. Events: `task` (export/import progress and completion), `folders` (a watched folder changed), `sd` (card inserted/removed), `dropped` (files dropped on the window).
-- Images reach the page as URLs on the local `MediaServer` (`/thumb`, `/view`, `/preview`), never as base64.
+- Images reach the page as URLs on the local `MediaServer` (`/thumb`, `/view`, `/preview`, `/raw`), never as base64. Develop posts pixels back the same way: `/drawn` (a list thumbnail) and `/developed` (a full-size export).
 - Long work (export, import) runs through `Api._run_task` on a worker thread; only one task runs at a time and it can be cancelled.
 
 ## Critical Patterns
@@ -48,9 +51,19 @@ Settings live in `%USERPROFILE%/AppData/Local/Aperture/settings.json` (`core.loa
 - Open photos with `core.open_image_upright()` so EXIF orientation is applied.
 - Save JPEGs with `core.save_jpeg_with_metadata()` so EXIF carries over to output files.
 - Output names are fixed: `{stem}{_45|_1191|_169|_11}[_Postcard|_Instant|...][_Stamped][_cmp]{ext}` and `DSC_{num}_Stacked[_cmp].jpg`. The Edited view's "exported" badges depend on them.
-- SD import copies each NEF before its JPG and writes to `<name>.part` first, so an interrupted import never leaves a JPG whose NEF is missing.
+- SD import copies NEFs only, in order, and writes to `<name>.part` first, so an interrupted import leaves no half-copied photo and the next one carries on. New means numbered after the newest NEF or JPG on this PC.
+- Deleting in Develop takes the NEF, its `.aperture.json` and the camera's JPG of the same shot. Lightroom's files (`.xmp`, `.acr`) are never touched.
 - Deleting goes to the Recycle Bin (`core.send_to_recycle_bin`); deleting permanently needs a second confirmation in the UI.
 - Metadata editing only supports JPG/JPEG.
+
+## Developing RAW files
+- Never write to a NEF. Edits are sparse: only values that differ from the default are stored, and an unedited photo has no `.aperture.json`. Add a new setting to `raw.normalize_edits` and `raw.default_edits`, a shader uniform in `gl.js` and a slider in `developPanel()`.
+- `GEOMETRY_KEYS` (crop, angle, turns, ratio) belong to one photo and are never pasted onto others.
+- Decoding: Nikon's High Efficiency NEFs go through `ticoraw` (to an in-memory DNG), then `rawpy` rebuilds full colour. Other NEFs go straight to `rawpy`. Both load lazily, so the rest of the app works without them; [tools/install_raw.bat](../tools/install_raw.bat) installs them.
+- Render steps in `gl.js`: `linear` once per photo, then per view `detail()` (lens, crop, noise, sharpening; cached until one of them changes) and `finish` (white balance, tone, colour; every slider move).
+- Shrunk previews sample `clean()`, a copy with noise already reduced at the photo's own resolution. Reducing noise after shrinking would blur detail that the export keeps.
+- Colours stay linear Rec. 2020 until the tone curve. Don't clip values below zero before noise reduction: that turns dark high-ISO areas magenta.
+- TicoRAW is a patented format and `ticoraw` is published as source only. Don't commit its compiled package, and check the licensing before sharing a build that contains it.
 
 ## Performance
 Camera JPEGs (~20 MP, 6-7 MB) cost about 70 ms just to entropy-decode, even at reduced scale, so avoid decoding the same file twice:
@@ -59,11 +72,14 @@ Camera JPEGs (~20 MP, 6-7 MB) cost about 70 ms just to entropy-decode, even at r
 - `core.open_image_upright(path, max_side=...)` decodes JPEGs at 1/2, 1/4 or 1/8 scale. Exports always use full resolution.
 - `Api.render_preview` renders one preview at a time, and superseded requests return `{"stale": True}`. Batch exports run on `EXPORT_WORKERS` threads.
 - The photo list is virtualized (`renderWindow` in `ui/js/library.js`): only tiles near the viewport exist in the DOM. Don't query `.tile` elements to find photos; use `S.lists`, `S.ui.grid` and `revealPath()`.
+- Develop shows the camera's embedded preview at once, swaps in the half-size decode (~0.3 s), and loads the full-size one only when zoomed in. Held arrow keys decode only the photo they stop on, and `Api.prefetch_raws` warms the neighbours.
+- An export takes about 2 s per photo. The next photo decodes while the current one is saved, and pixels are uploaded as a `Blob`, which is twice as fast as a typed array.
 - Put images into the page after `img.decode()`, inserting the decoded element itself, so large images don't stall the frame that paints them.
 
 ## Running and building
 ```powershell
 pip install pywebview pillow piexif geocoder
+tools\install_raw.bat            # RAW support for Develop (rawpy, ticoraw; needs Rust and Git)
 python app.py                    # set APERTURE_DEVTOOLS=1 to open the web inspector
 buildApp.bat                     # PyInstaller build from app.spec (bundles ui, locales, fonts, icon)
 python test_details.py <jpg>     # quick EXIF and stamp-font check

@@ -216,7 +216,7 @@ function develop(el, ms = 1700) {
 // Sample prints (Settings): a real photo rendered with the values under the sliders
 // ---------------------------------------------------------------------------
 function samplePhoto() {
-  for (const v of ['edited', 'dropped', 'captures']) {
+  for (const v of ['edited', 'dropped']) {
     const item = currentItem(v) || (S.lists[v] || [])[0];
     if (item) return item;
   }
